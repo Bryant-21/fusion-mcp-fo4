@@ -39,6 +39,7 @@ constexpr const char* kLoadSchema=R"({"type":"object","properties":{
 "required":["save"],"additionalProperties":false})";
 constexpr const char* kEmptySchema=R"({"type":"object","properties":{},"additionalProperties":false})";
 constexpr const char* kScreenshotSchema=R"({"type":"object","properties":{"hideHud":{"type":"boolean"},
+"includeUi":{"type":"boolean","description":"native only: copy the frame after the chained Present returns, so UI that other Present hooks draw (FusionUI/Fusion HUD, overlays) is included. Default false: the frame as the game finished it, before those hooks. On a flip-model swap chain the hooks run one extra test Present on that frame"},
 "face":{"type":"string","minLength":1,"maxLength":128,"description":"Reference to turn the player toward before capturing"},
 "method":{"type":"string","enum":["native","engine"],"description":"native (default): read the presented frame back from D3D11 into the FusionMCP screenshot folder; engine: the game's own ScreenShot command, which writes ScreenShotN.png into the game folder"}},"additionalProperties":false})";
 // Wall-clock bound for capture.image capture=true; the capture's own frame and
@@ -157,7 +158,7 @@ struct BuiltinCommands::State {
         FileEntry candidate;
         std::shared_ptr<HashJob> job;
         unsigned settlePolls=0;
-        bool restoreHud=false,hidHud=false,native=false;
+        bool restoreHud=false,hidHud=false,native=false,includeUi=false;
         std::uint64_t frameId=0;
     };
     std::shared_ptr<GameServices> services;
@@ -297,6 +298,8 @@ struct BuiltinCommands::State {
     FUSIONMCP_Status Screenshot(const FUSIONMCP_InvocationV1& i,const Json& args,FUSIONMCP_WriteFn writer,void* sink) {
         Operation o;o.kind=Kind::Screenshot;o.dispatched=now();
         o.native=args.value("method",std::string("native"))=="native";
+        o.includeUi=args.value("includeUi",false);
+        if (o.includeUi&&!o.native) return Write(writer,sink,Error("unsupported","includeUi applies to the native method only"));
         auto* frames=services->Frames();
         if (o.native&&(!frames||!frames->Installed())) return Write(writer,sink,Error("unavailable",NativeUnavailable(frames)));
         auto* adapter=services->World();
@@ -363,7 +366,9 @@ struct BuiltinCommands::State {
         }
         auto* frames=services->Frames();
         if (!frames) return Error("unavailable",NativeUnavailable(frames));
-        const auto admitted=frames->Request();
+        FrameCapture::Options options;
+        options.includeUi=o.includeUi;
+        const auto admitted=frames->Request(std::move(options));
         if (!admitted.code.empty()) return Error(admitted.code,admitted.message);
         o.frameId=admitted.id;
         return nullptr;
@@ -374,9 +379,10 @@ struct BuiltinCommands::State {
         o.frameId=0;
         if (status.state==FrameCapture::State::Failed) return Write(writer,sink,Error(status.code,status.message));
         return Write(writer,sink,Success({{"artifact",NativeArtifact(status)},{"source","native_present_readback"},
-            {"completion","file_verified"},{"hdr",false},{"hudHidden",o.hidHud},{"swapChainFormat",status.dxgiFormat},
+            {"completion","file_verified"},{"hdr",false},{"hudHidden",o.hidHud},{"includeUi",o.includeUi},{"swapChainFormat",status.dxgiFormat},
             {"presentCount",status.presentCount},
-            {"colorProcessing","Lossless copy of the swap chain image the game presented (game HUD included; F4FS's overlay is "
+            {"colorProcessing","Lossless copy of the swap chain image the game presented (game HUD included; UI drawn in other Present "
+                "hooks such as FusionUI only with includeUi; F4FS's overlay is "
                 "excluded behind its proxy presenter but included under its native presentation). 10-bit swap chains are saved "
                 "as 16-bit PNG; HDR values are not preserved"}}));
     }
@@ -486,7 +492,7 @@ BuiltinCommands::BuiltinCommands(std::shared_ptr<GameServices> services,RequestB
             "(dimensions and SHA-256). Default method native: a D3D11 readback of the game's swap chain at Present, saved in the "
             "FusionMCP screenshot folder; fails with frames_not_presented when the game presents no frame (minimized, display off). "
             "method engine: the game's ScreenShot command (ScreenShotN.png in the game folder). SDR output; not HDR-preserving. "
-            "Optional: hideHud (restored afterwards) and face (turn the player toward a reference first). Fetch the pixels with "
+            "Optional: hideHud (restored afterwards), includeUi (also capture UI drawn by other Present hooks, e.g. FusionUI) and face (turn the player toward a reference first). Fetch the pixels with "
             "fusionmcp.capture.image.",
             kScreenshotSchema,FUSIONMCP_COMMAND_MUTATING|FUSIONMCP_COMMAND_ASYNC);
         if (auto* world=s.services->World()) {

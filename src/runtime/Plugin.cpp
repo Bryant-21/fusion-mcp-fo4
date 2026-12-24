@@ -15,6 +15,7 @@
 #include "fusionframework/Require.h"
 #include "runtime/LegacyQuery.h"
 #include "runtime/NativeGameServices.h"
+#include "runtime/LoadWatchRuntime.h"
 #include "runtime/PresentCapture.h"
 #include "runtime/RenderDocTools.h"
 #include <array>
@@ -165,6 +166,9 @@ void Message(F4SE::MessagingInterface::Message* message) noexcept {
             const auto epoch=Core().AdvanceEpoch();Core().SetOwnerAvailable(Owner::Game,available);
             Game().SetLifecycle(epoch,available);
             if (nativeServices) {nativeServices->ResolveSaveDirectory();REX::INFO("FusionMCP save directory: {}",nativeServices->SaveDirectory());}
+            // [LoadWatch] Enabled (default true): passive equip / subgraph / Pip-Boy close log, no transport needed.
+            if (auto* world=nativeServices?nativeServices->NativeWorld():nullptr;world&&runtime::LoadConfig().GetBool("LoadWatch","Enabled",true))
+                runtime::StartLoadWatch(*world);
             break;
         }
         case F4SE::MessagingInterface::kPreLoadGame: {
@@ -183,6 +187,7 @@ void Message(F4SE::MessagingInterface::Message* message) noexcept {
             const bool success=message->data!=nullptr;
             REX::INFO("FusionMCP PostLoadGame dataLen={} data={} success={}",message->dataLen,reinterpret_cast<std::uintptr_t>(message->data),success);
             if (builtins) builtins->Saves().OnPostLoad(success,epoch);
+            runtime::LoadWatchGameLoaded();
             Wake();break;
         }
         case F4SE::MessagingInterface::kNewGame: {

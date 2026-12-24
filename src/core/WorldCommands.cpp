@@ -1,5 +1,6 @@
 #include "WorldCommands.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -32,6 +33,10 @@ constexpr const char* kLookSchema=R"({"type":"object","properties":{"yaw":{"type
 constexpr const char* kHoldSchema=R"({"type":"object","properties":{"controls":{"type":"array","minItems":1,"maxItems":6,"items":{"enum":
 ["forward","back","strafe_left","strafe_right","jump","sprint","sneak","activate","reload","fire","aim","ready_weapon"]}},
 "durationMs":{"type":"integer","minimum":1,"maximum":10000}},"required":["controls","durationMs"],"additionalProperties":false})";
+constexpr const char* kKeySchema=R"({"type":"object","properties":{"key":{"oneOf":[{"type":"string","minLength":1,"maxLength":16},
+{"type":"integer","minimum":1,"maximum":65535}],"description":"Keyboard: Enter, Tab, Escape, Space, Backspace, Up, Down, Left, Right, PageUp, PageDown, Home, End, Insert, Delete, F1-F12, LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, A-Z, 0-9 or a Windows virtual-key code. Gamepad: A, B, X, Y, Start, Back, LB, RB, LT, RT, LS, RS, DPadUp, DPadDown, DPadLeft, DPadRight or the engine's pad code (XInput button mask, 9/10 = LT/RT). Case, '_' and '-' are ignored"},
+"device":{"enum":["keyboard","gamepad"],"description":"Default keyboard"},
+"durationMs":{"type":"integer","minimum":1,"maximum":10000,"description":"Time held before the release, default 100"}},"required":["key"],"additionalProperties":false})";
 constexpr const char* kWaitSchema=R"({"type":"object","properties":{"condition":{"enum":["world_ready","menu_open","menu_closed",
 "messagebox_open","messagebox_closed","ref_3d","in_combat","not_in_combat","dead","near_player"]},
 "target":{"type":"string","minLength":1,"maxLength":128},"menu":{"type":"string","minLength":1,"maxLength":64},
@@ -55,6 +60,9 @@ constexpr const char* kActiveClipsSchema=R"({"type":"object","properties":{"targ
 "limit":{"type":"integer","minimum":1,"maximum":128,"description":"Max clips, default 48"}},"additionalProperties":false})";
 constexpr const char* kWeapon3DSchema=R"({"type":"object","properties":{"target":{"type":"string","minLength":1,"maxLength":128,"description":"Default player"}},
 "additionalProperties":false})";
+constexpr const char* kSubgraphsSchema=R"({"type":"object","properties":{"target":{"type":"string","minLength":1,"maxLength":128,"description":"Default player"},
+"pendingOnly":{"type":"boolean","description":"List only map entries that have not finished loading"}},"additionalProperties":false})";
+constexpr std::size_t kSubgraphIdPool=127;
 constexpr const char* kMatrixConvention="rotate[row][col] is NiMatrix3::entry as stored. FO4 renders child = transpose(rotate) * point "
     "(the transpose of CommonLib's NiMatrix3 operator*): row r of rotate is the parent-space image of local axis r.";
 
@@ -78,6 +86,10 @@ bool LabelMatches(const std::string& button,const std::string& wanted) {
 std::string Hex(std::uint32_t value,int digits) {
     char buffer[16];std::snprintf(buffer,sizeof(buffer),"%0*X",digits,value);return buffer;
 }
+std::string Hex64(std::uint64_t value) {
+    char buffer[24];std::snprintf(buffer,sizeof(buffer),"%016llX",static_cast<unsigned long long>(value));return buffer;
+}
+constexpr double kUnitsPerMetre=69.99125;
 double Round(double value) {return std::round(value*100.0)/100.0;}
 double Precise(double value) {return std::round(value*1.0e5)/1.0e5;}
 Json PreciseVec(const Vec3& v) {return Json::array({Precise(v.x),Precise(v.y),Precise(v.z)});}
@@ -121,6 +133,28 @@ FUSIONMCP_Status Pending(FUSIONMCP_WriteFn writer,void* sink,const std::string& 
 std::int64_t Ms(RequestTime from,RequestTime to) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(to-from).count();
 }
+float Seconds(RequestTime from,RequestTime to) {return std::chrono::duration<float>(to-from).count();}
+std::optional<std::uint32_t> KeyCode(const Json& key,bool gamepad) {
+    if (key.is_number_integer()) return key.get<std::uint32_t>();
+    std::string name;
+    for (const char c:Lower(key.get<std::string>())) if (c!='_'&&c!='-') name+=c;
+    static const std::map<std::string,std::uint32_t> keyboard{{"enter",0x0D},{"return",0x0D},{"tab",0x09},{"escape",0x1B},{"esc",0x1B},
+        {"space",0x20},{"backspace",0x08},{"left",0x25},{"up",0x26},{"right",0x27},{"down",0x28},{"pageup",0x21},{"pagedown",0x22},
+        {"end",0x23},{"home",0x24},{"insert",0x2D},{"delete",0x2E},{"lshift",0xA0},{"rshift",0xA1},{"lctrl",0xA2},{"rctrl",0xA3},
+        {"lalt",0xA4},{"ralt",0xA5}};
+    static const std::map<std::string,std::uint32_t> pad{{"dpadup",0x0001},{"dpaddown",0x0002},{"dpadleft",0x0004},{"dpadright",0x0008},
+        {"lt",0x0009},{"rt",0x000A},{"start",0x0010},{"back",0x0020},{"ls",0x0040},{"rs",0x0080},{"lb",0x0100},{"rb",0x0200},
+        {"a",0x1000},{"b",0x2000},{"x",0x4000},{"y",0x8000}};
+    const auto& names=gamepad?pad:keyboard;
+    if (const auto it=names.find(name);it!=names.end()) return it->second;
+    if (gamepad) return std::nullopt;
+    if (name.size()==1&&((name[0]>='a'&&name[0]<='z')||(name[0]>='0'&&name[0]<='9'))) return static_cast<std::uint32_t>(std::toupper(name[0]));
+    if (name.size()>=2&&name.size()<=3&&name[0]=='f'&&std::all_of(name.begin()+1,name.end(),[](char c){return c>='0'&&c<='9';})) {
+        const auto n=std::stoi(name.substr(1));
+        if (n>=1&&n<=12) return static_cast<std::uint32_t>(0x6F+n);
+    }
+    return std::nullopt;
+}
 }
 
 std::vector<WorldCommands::Spec> WorldCommands::Specs() {
@@ -131,6 +165,8 @@ std::vector<WorldCommands::Spec> WorldCommands::Specs() {
         {"global.set","Write a global variable (GLOB) directly, without the script compiler; returns the previous and new value. "
             "Constant globals are refused, as the console refuses them.",kGlobalSetSchema,mutating},
         {"time.set","Set the hour of day (the Calendar's GameHour global) directly; returns the previous and new hour.",kTimeSchema,mutating},
+        {"settings.reload","Make every Fusion mod read its settings files (Data/F4SE/Plugins/*.toml) again after you edited one. "
+            "They are otherwise read only at start and after a save made in the game.",kEmpty,mutating},
         {"ref.inspect","Copy of one loaded reference: base form, position, angle (degrees), cell/worldspace, enabled, 3D loaded, distance to player.",kTargetSchema,0},
         {"actor.state","Actor reference state: dead, health, combat and target, AI package, race, level and inventory with equipped flags (bounded).",kActorSchema,0},
         {"scene.nearby","Loaded references near an anchor (default player), nearest first. kind: any (default), actor, or a form type such as WEAP or CONT.",kNearbySchema,0},
@@ -141,7 +177,11 @@ std::vector<WorldCommands::Spec> WorldCommands::Specs() {
         {"camera.state","Camera mode (first, third, free) and player yaw/pitch in degrees.",kEmpty,0},
         {"camera.mode","Switch the camera to first person, third person, or free camera (simulation keeps running).",kModeSchema,mutating},
         {"camera.look","Set player yaw/pitch in degrees (absolute, or relative=true), or turn to face target.",kLookSchema,mutating},
-        {"input.hold","Hold player controls for durationMs (max 10 s) through the engine input path, then release. Async; cancel releases.",kHoldSchema,mutating|async},
+        {"input.hold","Hold player controls for durationMs (max 10 s) through the engine input path, then release. Hold sprint together with forward in one call: it is pressed once the player moves and again until the engine sprints, and the result gives sprinted and topSpeedMps. Async; cancel releases. reload is a ReadyWeapon tap (R): keep it short (<= 200 ms), a long hold holsters.",kHoldSchema,mutating|async},
+        {"input.key","Press one key or pad button through the engine's input queue, the path real devices take, so open menus "
+            "(workshop, Pip-Boy, containers, message boxes) get it as well as player controls, mapped in the current input context. "
+            "Held for durationMs (default 100, max 10 s) with a repeat event on each owner pass (~100 ms), then released with that "
+            "held time. Async; cancel releases.",kKeySchema,mutating|async},
         {"wait.until","Async barrier: completes when the condition holds on two consecutive Game owner samples, or fails at timeoutMs "
             "(default 30 s). Conditions: world_ready, menu_open/menu_closed (menu), messagebox_open/closed, ref_3d, in_combat, "
             "not_in_combat, dead (target), near_player (target, radius).",kWaitSchema,async},
@@ -157,6 +197,15 @@ std::vector<WorldCommands::Spec> WorldCommands::Specs() {
         {"actor.weapon_cull_state","Read-only: why an actor's weapon may be culled: weaponCullCounter (raw and decoded), weaponState, "
             "gunState, the AI process weapon-loading queries, Weapon / RArm_Hand culling in 1P and 3P and the weapon part's graph manager.",
             kWeapon3DSchema,0},
+        {"pipboy.state","Read-only: PipboyManager flags (active, opening, closing, raising, menu close queued, examine mode), the menu "
+            "and open/close animation events, the lowering reason, the item whose animation plays on close, and the input-enable "
+            "state: cached flags, whether the Pip-Boy event (kMainFour) is enabled and every layer that disables an event, by name. "
+            "hudModes: HUDMenu's HUD-mode stack and the PipboyMenu object (address, refcount), sampled on the UI thread at the "
+            "previous call.",kEmpty,0},
+        {"anim.subgraphs","Read-only: the engine's shared subgraph map (weapon and Pip-Boy behaviour sets: graph, root behaviour file, "
+            "finished, AnimTextData filenames found, use count, IO task states) and the swap slots of the target's behaviour graphs "
+            "(default player), each matched to its map entry; a slot not linked waits for its entry to finish. pendingOnly lists "
+            "only unfinished entries.",kSubgraphsSchema,0},
         {"anim.watch","Record animation graph events of a reference for durationMs (max 30 s), optionally only tags containing a substring.",kWatchSchema,async},
     };
 }
@@ -250,6 +299,8 @@ std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command
         operations_[id]=std::move(o);
         return Pending(writer,sink,id);
     }
+    if (command=="settings.reload") return Write(writer,sink,
+        world_.ReloadSettings()?Success({{"reloaded",true}}):Error("unavailable","Settings cannot be reloaded here"));
     if (command=="ui.menus") {
         Json menus=Json::array();
         for (auto& name:world_.OpenMenus()) menus.push_back(Printable(name));
@@ -313,7 +364,21 @@ std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command
                 return Write(writer,sink,Error("input_failed",std::string(ControlName(c))+": "+reason));
             }
         }
+        o.sprint=std::find(o.controls.begin(),o.controls.end(),Control::Sprint)!=o.controls.end();
         const auto id="world-hold-"+std::to_string(i.request_id);
+        operations_[id]=std::move(o);
+        return Pending(writer,sink,id);
+    }
+    if (command=="input.key") {
+        const bool gamepad=args.value("device",std::string("keyboard"))=="gamepad";
+        const auto code=KeyCode(args["key"],gamepad);
+        if (!code) return Write(writer,sink,Error("invalid_arguments",std::string("Unknown ")+(gamepad?"pad button":"key")+" name; see the key description"));
+        Operation o;o.kind=Kind::Key;o.started=now_();
+        o.deadline=o.started+std::chrono::milliseconds(args.value("durationMs",static_cast<std::int64_t>(kKeyTap.count())));
+        o.device=gamepad?KeyDevice::Gamepad:KeyDevice::Keyboard;o.idCode=*code;
+        std::string reason;
+        if (!world_.SendButton(o.device,o.idCode,true,0,reason)) return Write(writer,sink,Error("input_failed",reason));
+        const auto id="world-key-"+std::to_string(i.request_id);
         operations_[id]=std::move(o);
         return Pending(writer,sink,id);
     }
@@ -445,6 +510,69 @@ std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command
                 {"itemEquipQueued",s->itemEquipQueued}}:Json()},
             {"nodes",std::move(nodes)},{"weaponPart",{{"firstPerson",part(true)},{"thirdPerson",part(false)}}}}));
     }
+    if (command=="pipboy.state") {
+        std::string reason;
+        const auto p=world_.Pipboy(reason);
+        if (!p) return Write(writer,sink,Error("unavailable",reason));
+        constexpr std::uint32_t kMainFour=0x100;
+        std::string inputReason;
+        Json input={{"error",nullptr}};
+        if (const auto in=world_.InputEnable(inputReason)) {
+            Json layers=Json::array();
+            for (const auto& l:in->disabling) layers.push_back({{"index",l.index},{"name",Printable(l.name)},
+                {"userEvents",Hex(l.userEvents,8)},{"otherEvents",Hex(l.otherEvents,8)}});
+            input={{"userEvents",Hex(in->userEvents,8)},{"otherEvents",Hex(in->otherEvents,8)},
+                {"pipboyEnabled",(in->userEvents&kMainFour)!=0},{"disablingLayers",std::move(layers)}};
+        } else input["error"]=inputReason;
+        std::string hudReason;
+        Json hud={{"error",nullptr}};
+        if (const auto h=world_.HudModeStack(hudReason)) {
+            Json modes=Json::array();
+            for (const auto& m:h->modes) modes.push_back(Printable(m));
+            hud={{"modes",std::move(modes)},{"pipboyMenu",h->pipboyMenu?Json(Hex64(h->pipboyMenu)):Json()},{"pipboyMenuRefs",h->pipboyMenuRefs}};
+        } else hud["error"]=hudReason;
+        return Write(writer,sink,Success({{"active",p->active},{"input",std::move(input)},{"hudModes",std::move(hud)},{"opening",p->opening},{"closing",p->closing},{"raising",p->raising},
+            {"menuCloseQueued",p->menuCloseQueued},{"examineMode",p->examineMode},{"menuToOpen",Printable(p->menuToOpen)},
+            {"openAnimEvent",Printable(p->openAnimEvent)},{"closeAnimEvent",Printable(p->closeAnimEvent)},
+            {"loweringReason",p->loweringReason},{"itemAnimOnClose",p->itemAnimOnClose.found?ToJson(p->itemAnimOnClose):Json()}}));
+    }
+    if (command=="anim.subgraphs") {
+        const auto ref=reference("target","player");
+        if (!ref) return Write(writer,sink,error);
+        std::string reason;
+        const auto all=world_.Subgraphs(reason);
+        if (all.empty()&&!reason.empty()) return Write(writer,sink,Error("unavailable",reason));
+        const bool pendingOnly=args.value("pendingOnly",false);
+        Json entries=Json::array();
+        std::size_t pending=0;
+        for (const auto& s:all) {
+            pending+=!s.finished;
+            if (pendingOnly&&s.finished) continue;
+            Json files=Json::array();
+            for (const auto& f:s.behaviorFiles) files.push_back(Printable(f));
+            entries.push_back({{"handle",Hex64(s.handle)},{"identifier",Hex64(s.identifier)},{"graph",Printable(s.graph)},
+                {"finished",s.finished},{"foundFilenames",s.foundFilenames},{"useCount",s.useCount},{"slotId",s.slotId},
+                {"taskState",s.taskState},{"queuedState",s.queuedState},{"behaviorFiles",std::move(files)},
+                {"behaviorFileCount",s.behaviorFileCount},{"animationPathCount",s.animationPathCount}});
+        }
+        std::string graphReason;
+        Json graphs=Json::array();
+        for (const auto& g:world_.GraphSwapData(ref->formId,graphReason)) {
+            Json slots=Json::array();
+            for (const auto& slot:g.slots) {
+                const auto it=std::find_if(all.begin(),all.end(),[&](const SubgraphLoad& s){return s.handle==slot.handle;});
+                const bool inMap=it!=all.end();
+                slots.push_back({{"handle",Hex64(slot.handle)},{"linked",slot.loaded},{"useCount",slot.useCount},
+                    {"waitingForRemove",slot.waitingForRemove},{"inMap",inMap},{"finished",inMap?Json(it->finished):Json()},
+                    {"graph",inMap?Json(Printable(it->graph)):Json()}});
+            }
+            graphs.push_back({{"source",g.source},{"graphIndex",g.graphIndex},{"activeGraph",g.activeGraph},{"graph",Printable(g.graph)},
+                {"slots",std::move(slots)}});
+        }
+        return Write(writer,sink,Success({{"refId",Hex(ref->formId,8)},{"entries",all.size()},{"pending",pending},
+            {"idPool",kSubgraphIdPool},{"subgraphs",std::move(entries)},{"graphs",std::move(graphs)},
+            {"graphError",graphReason.empty()?Json():Json(graphReason)}}));
+    }
     if (command=="anim.watch") {
         const auto ref=reference("target",nullptr);
         if (!ref) return Write(writer,sink,error);
@@ -495,6 +623,7 @@ bool WorldCommands::ConditionMet(Operation& o,std::string& observed) {
 void WorldCommands::Finish(Operation& o) {
     std::string ignored;
     if (o.kind==Kind::Hold) for (const auto c:o.controls) world_.SetControl(c,false,ignored);
+    if (o.kind==Kind::Key) world_.SendButton(o.device,o.idCode,false,Seconds(o.started,now_()),ignored);
     if (o.kind==Kind::Watch&&o.watchId) {world_.StopAnimWatch(o.watchId);o.watchId=0;}
 }
 
@@ -512,11 +641,33 @@ std::optional<FUSIONMCP_Status> WorldCommands::Poll(const std::string& operation
     };
     switch (o.kind) {
     case Kind::Hold: {
+        if (o.sprint) {
+            const auto p=world_.InspectRef(kPlayerRef).position;
+            o.speed.Add(now,p.x,p.y);
+            o.sprinted|=world_.PlayerSprinting();
+        }
         if (now<o.deadline) return FUSIONMCP_PENDING;
         Json controls=Json::array();
         for (const auto c:o.controls) controls.push_back(ControlName(c));
-        return done(Success({{"controls",std::move(controls)},{"heldMs",Ms(o.started,now)},{"released",true},
-            {"note","Input was delivered to the engine; whether the player moved or acted is not verified."}}));
+        Json result={{"controls",std::move(controls)},{"heldMs",Ms(o.started,now)},{"released",true},
+            {"note","Input was delivered to the engine; whether the player moved or acted is not verified."}};
+        if (o.sprint) {
+            result["sprinted"]=o.sprinted;
+            result["topSpeedMps"]=Round(o.speed.Top()/kUnitsPerMetre);
+            result["note"]=o.sprinted?"The engine reported a sprint. topSpeedMps is from distance covered over 0.5 s (the whole hold when shorter)."
+                :"The player did NOT sprint: the engine needs forward movement input, action points, and no attack or overencumbrance.";
+        }
+        return done(Success(std::move(result)));
+    }
+    case Kind::Key: {
+        if (now<o.deadline) {
+            std::string ignored;
+            world_.SendButton(o.device,o.idCode,true,Seconds(o.started,now),ignored);
+            return FUSIONMCP_PENDING;
+        }
+        return done(Success({{"device",o.device==KeyDevice::Gamepad?"gamepad":"keyboard"},{"idCode",Hex(o.idCode,4)},
+            {"heldMs",Ms(o.started,now)},{"released",true},
+            {"note","Pressed and released through the engine input queue; whether a menu or control acted is not verified."}}));
     }
     case Kind::Wait: {
         std::string observed;

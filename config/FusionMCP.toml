@@ -13,3 +13,9 @@ IdleQuitMinutes = 0
 [RenderDoc]
 Load = false
 DllPath = 'C:\Program Files\RenderDoc\renderdoc.dll'
+
+# Passive load watch, independent of [MCP] Enabled: logs the player's equips, the engine's shared subgraph loads,
+# Pip-Boy open/close, menus, HUD visibility and HUD modes, input-enable layers and the weapon-loading flags into FusionMCP.log
+# ("[load watch]" lines), and writes a full state dump 3 s after every Pip-Boy menu close.
+[LoadWatch]
+Enabled = true

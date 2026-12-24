@@ -5,9 +5,13 @@
 #include "runtime/NativeWorldServices.h"
 #include "GameIDs.h"
 #include "core/HookChain.h"
+#include "core/SprintInput.h"
+#include "fusionframework/Config.h"
+#include "fusionui/fo4/MenuRefs.h"
 #include <Windows.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -49,7 +53,8 @@ const char* UserEvent(Control c) {
     case Control::Sprint:return "Sprint";
     case Control::Sneak:return "Sneak";
     case Control::Activate:return "Activate";
-    case Control::Reload:return "Reload";
+    // FO4 has no reload user event: ReadyWeaponHandler reloads on a short tap of ReadyWeapon (R) with the weapon drawn.
+    case Control::Reload:return "ReadyWeapon";
     case Control::Fire:return "PrimaryAttack";
     case Control::Aim:return "SecondaryAttack";
     case Control::ReadyWeapon:return "ReadyWeapon";
@@ -110,6 +115,7 @@ struct HeldInput {
     RE::INPUT_DEVICE device=RE::INPUT_DEVICE::kKeyboard;
     std::chrono::steady_clock::time_point since;
     bool pressSent=false,releasing=false;
+    SprintPress sprint;
 };
 struct InputState {
     std::mutex mutex;
@@ -118,6 +124,15 @@ struct InputState {
     void (*original)(RE::BSInputEventReceiver*,const RE::InputEvent*)=nullptr;
 };
 InputState& Input() {static auto* const state=new InputState;return *state;}
+
+bool PlayerSprintingNow(const RE::PlayerCharacter& player) {
+    return player.sprintToggled&&static_cast<const RE::IMovementState&>(player).DoGetSprinting();
+}
+bool MovementHeld(const InputState& input) {
+    return std::any_of(input.held.begin(),input.held.end(),[](const auto& entry) {
+        return entry.first=="Forward"||entry.first=="Back"||entry.first=="StrafeLeft"||entry.first=="StrafeRight";
+    });
+}
 
 bool Chainable(std::uintptr_t current,std::uintptr_t engine) {
     HMODULE owner=nullptr;
@@ -133,8 +148,19 @@ void HookedPerformInputProcessing(RE::BSInputEventReceiver* self,const RE::Input
     {
         std::scoped_lock lock(input.mutex);
         const auto now=std::chrono::steady_clock::now();
+        const auto* player=RE::PlayerCharacter::GetSingleton();
+        const auto& previousMove=static_cast<RE::PlayerControls*>(self)->data.prevMoveVec;
+        const bool sprintWaits=player&&MovementHeld(input);
+        // SprintHandler refuses the press unless the previous frame's movement input is above 0.5, and the
+        // animation graph loses a sprint start that arrives before the player has any speed.
+        const bool moving=sprintWaits&&std::hypot(previousMove.x,previousMove.y)>0.5f&&
+            static_cast<const RE::IMovementState&>(*player).DoGetCurrentSpeed()>0;
         for (auto it=input.held.begin();it!=input.held.end()&&used<kMaxEvents;) {
             auto& h=it->second;
+            if (sprintWaits&&it->first=="Sprint") {
+                if (!h.releasing&&h.sprint.Due(moving,player->sprintToggled,PlayerSprintingNow(*player),now)) h.pressSent=false;
+                else if (!h.pressSent) {it=h.releasing?input.held.erase(it):std::next(it);continue;}
+            }
             auto& e=events[used++];
             *reinterpret_cast<std::uintptr_t*>(&e)=input.buttonVtable;
             e.device=h.device;e.eventType=RE::INPUT_EVENT_TYPE::kButton;
@@ -205,6 +231,23 @@ void NativeWorldServices::ReleaseAllControls() {
     auto& input=Input();
     std::scoped_lock lock(input.mutex);
     for (auto& [name,h]:input.held) h.releasing=true;
+}
+
+// The same call the engine's own devices make while polling, so ControlMap maps the event in the current input
+// context and every receiver (MenuControls, PlayerControls, the open menus) reads it on its next pass.
+bool NativeWorldServices::SendButton(KeyDevice device,std::uint32_t idCode,bool down,float heldSecs,std::string& error) {
+    if (slot_<0) {error="Input is not verified on this runtime";return false;}
+    auto* queue=*reinterpret_cast<void**>(ids::Input::EventQueue.address());
+    if (!queue) {error="The engine input queue is not initialised yet";return false;}
+    using AddButtonEvent=void(*)(void*,RE::INPUT_DEVICE,std::int32_t,std::int32_t,float,float);
+    const auto engineDevice=device==KeyDevice::Gamepad?RE::INPUT_DEVICE::kGamepad:RE::INPUT_DEVICE::kKeyboard;
+    reinterpret_cast<AddButtonEvent>(ids::Input::AddButtonEvent.address())(queue,engineDevice,0,static_cast<std::int32_t>(idCode),down?1.0f:0.0f,heldSecs);
+    return true;
+}
+
+bool NativeWorldServices::PlayerSprinting() {
+    const auto* player=RE::PlayerCharacter::GetSingleton();
+    return player&&PlayerSprintingNow(*player);
 }
 
 FormInfo NativeWorldServices::ResolveForm(const std::string& spec) {
@@ -358,6 +401,10 @@ bool NativeWorldServices::WriteGlobal(std::uint32_t formId,float value,std::stri
     auto* global=Global(formId);
     if (!global) {error="Not a global variable";return false;}
     global->value=value;
+    return true;
+}
+bool NativeWorldServices::ReloadSettings() {
+    fusionframework::config::Reload();
     return true;
 }
 std::uint32_t NativeWorldServices::GameHourGlobal() {
@@ -641,6 +688,134 @@ std::optional<WeaponCullState> NativeWorldServices::WeaponCull(std::uint32_t for
 }
 
 namespace {
+constexpr std::uint32_t kMaxListedBehaviorFiles=4;
+std::string Text(const RE::BSFixedString& s) {return Printable(s.c_str()?s.c_str():"");}
+const RE::BSFixedString& FixedAt(const std::byte* object,std::size_t offset) {return *reinterpret_cast<const RE::BSFixedString*>(object+offset);}
+const RE::BSTArray<RE::BSFixedString>& FixedArrayAt(const std::byte* object,std::size_t offset) {
+    return *reinterpret_cast<const RE::BSTArray<RE::BSFixedString>*>(object+offset);
+}
+struct RawSwapSlot {std::byte bytes[ids::SubBehaviors::SlotSize];};
+static_assert(sizeof(RawSwapSlot)==0x48);
+}
+std::optional<PipboyStatus> NativeWorldServices::Pipboy(std::string& error) {
+    if (slot_<0) {error="Pip-Boy state is not verified on this runtime";return std::nullopt;}
+    auto* p=RE::PipboyManager::GetSingleton();
+    if (!p) {error="PipboyManager does not exist yet";return std::nullopt;}
+    PipboyStatus s;
+    s.active=p->QPipboyActive();
+    s.opening=p->pipboyOpening;s.closing=p->pipboyClosing;s.raising=p->pipboyRaising;
+    s.menuCloseQueued=p->pipboyMenuCloseQueued;s.examineMode=p->pipboyExamineMode;
+    s.menuToOpen=Text(p->menuToOpen);s.openAnimEvent=Text(p->openAnimEvent);s.closeAnimEvent=Text(p->closeAnimEvent);
+    s.loweringReason=static_cast<std::int32_t>(std::to_underlying(*p->loweringReason));
+    if (p->itemAnimOnClose) s.itemAnimOnClose=Describe(p->itemAnimOnClose);
+    return s;
+}
+// Layer flags are read under the manager's own layer lock, as EnableUserEvent writes them.
+std::optional<InputEnableState> NativeWorldServices::InputEnable(std::string& error) {
+    if (slot_<0) {error="Input layers are not verified on this runtime";return std::nullopt;}
+    auto* m=RE::BSInputEnableManager::GetSingleton();
+    if (!m) {error="BSInputEnableManager does not exist yet";return std::nullopt;}
+    constexpr std::uint32_t kAllEnabled=0xFFFFFFFF;
+    InputEnableState s;
+    s.userEvents=m->cachedInputUserEventsFlags.underlying();s.otherEvents=m->cachedOtherInputEventsFlags.underlying();
+    const RE::BSAutoLock lock{m->layerLock};
+    for (std::uint32_t n=0;n<m->layers.size();++n) {
+        const auto user=m->layers[n].inputUserEvents.underlying(),other=m->layers[n].otherInputEvents.underlying();
+        if (user==kAllEnabled&&other==kAllEnabled) continue;
+        s.disabling.push_back({n,n<m->debugNames.size()?Text(m->debugNames[n]):std::string(),user,other});
+    }
+    return s;
+}
+// Menu constructors and destructors push and pop HUD modes on the UI thread, so a UI task copies the stack; each call
+// returns the copy the previous call's task took. Reads raw pointers only: a Scaleform::Ptr copy is a non-atomic AddRef.
+std::optional<HudModes> NativeWorldServices::HudModeStack(std::string& error) {
+    static std::mutex mutex;
+    static std::optional<HudModes> last;
+    const auto* tasks=F4SE::GetTaskInterface();
+    if (!tasks) {error="F4SE task interface unavailable";return std::nullopt;}
+    tasks->AddUITask([] {
+        auto* ui=RE::UI::GetSingleton();
+        if (!ui) return;
+        HudModes s;
+        {
+            const RE::BSAutoReadLock lock{RE::UI::GetMenuMapRWLock()};
+            const auto hud=ui->menuMap.find(RE::BSFixedString("HUDMenu"));
+            if (hud!=ui->menuMap.end()&&hud->second.menu)
+                for (const auto& mode:static_cast<const RE::HUDMenu*>(hud->second.menu.get())->hudModes) s.modes.push_back(Text(mode.modeString));
+            const auto pipboy=ui->menuMap.find(RE::BSFixedString("PipboyMenu"));
+            if (pipboy!=ui->menuMap.end()&&pipboy->second.menu) {
+                const auto* menu=pipboy->second.menu.get();
+                s.pipboyMenu=reinterpret_cast<std::uintptr_t>(menu);
+                s.pipboyMenuRefs=*reinterpret_cast<const volatile std::int32_t*>(reinterpret_cast<const std::byte*>(menu)+0x8);  // Scaleform::RefCountImplCore::refCount
+            }
+        }
+        std::scoped_lock lock(mutex);
+        last=std::move(s);
+    });
+    std::scoped_lock lock(mutex);
+    if (!last) error="HUD modes not sampled yet";
+    return last;
+}
+// The map holds every shared subgraph anyone requested. Under the engine's own lock: IO threads insert and
+// finish entries. An entry's file arrays are filled before it is inserted and never change after.
+std::vector<SubgraphLoad> NativeWorldServices::Subgraphs(std::string& error) {
+    std::vector<SubgraphLoad> out;
+    if (slot_<0) {error="Subgraph state is not verified on this runtime";return out;}
+    auto* singleton=*REL::Relocation<std::byte**>{ids::SubBehaviors::Singleton};
+    if (!singleton) {error="The subgraph singleton does not exist yet";return out;}
+    namespace sb=ids::SubBehaviors;
+    const RE::BSAutoLock lock{*reinterpret_cast<RE::BSSpinLock*>(singleton+sb::Lock)};
+    const auto& map=*reinterpret_cast<const RE::BSTHashMap<std::uint64_t,const std::byte*>*>(singleton+sb::Map);
+    for (const auto& [handle,data]:map) {
+        if (!data) continue;
+        SubgraphLoad s;s.handle=handle;
+        s.identifier=Field<std::uint64_t>(data,sb::Identifier);
+        s.graph=Text(FixedAt(data,sb::GraphName));
+        const auto& files=FixedArrayAt(data,sb::BehaviorFiles);
+        s.behaviorFileCount=files.size();
+        for (std::uint32_t n=0;n<files.size()&&n<kMaxListedBehaviorFiles;++n) s.behaviorFiles.push_back(Text(files[n]));
+        s.animationPathCount=FixedArrayAt(data,sb::AnimationPaths).size();
+        s.finished=Field<bool>(data,sb::FinishedLoading);s.foundFilenames=Field<bool>(data,sb::FoundFilenames);
+        s.useCount=Field<std::uint16_t>(data,sb::UseCount);s.slotId=Field<std::uint8_t>(data,sb::SlotId);
+        s.taskState=Field<std::int32_t>(data,sb::TaskState);
+        if (const auto* queued=Field<const std::byte*>(data,sb::QueuedHandles)) s.queuedState=Field<std::int32_t>(queued,sb::TaskState);
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+// Lock order as the engine's swap update: the manager's update lock, then each graph's swap-data lock.
+std::vector<GraphSwaps> NativeWorldServices::GraphSwapData(std::uint32_t formId,std::string& error) {
+    std::vector<GraphSwaps> out;
+    if (slot_<0) {error="Graph swap data is not verified on this runtime";return out;}
+    auto* ref=Reference(formId);
+    if (!ref) {error="Reference not loaded";return out;}
+    RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
+    if (!static_cast<const RE::IAnimationGraphManagerHolder*>(ref)->GetAnimationGraphManagerImpl(manager)||!manager) {
+        error="The reference has no animation graph";return out;}
+    namespace sb=ids::SubBehaviors;
+    const RE::BSAutoLock lock{manager->updateLock};
+    for (std::uint32_t index=0;index<manager->graph.size();++index) {
+        const auto* graph=reinterpret_cast<const std::byte*>(manager->graph[index].get());
+        if (!graph) continue;
+        GraphSwaps g;g.source="actor";g.graphIndex=index;g.activeGraph=index==manager->activeGraph;
+        if (const auto* root=Field<const void*>(graph,ids::Behavior::GraphRootBehavior))
+            if (const auto* name=HkString(root,ids::Behavior::NodeName)) g.graph=Printable(name);
+        if (const auto* swap=Field<const std::byte*>(graph,sb::GraphSwapData)) {
+            auto* swapLock=Field<RE::BSSpinLock*>(swap,sb::SwapLock);
+            if (swapLock) swapLock->lock();
+            const REX::TScopeExit unlock{[&]() noexcept {if (swapLock) swapLock->unlock();}};
+            for (const auto& raw:*reinterpret_cast<const RE::BSTArray<RawSwapSlot>*>(swap)) {
+                const auto* slot=raw.bytes;
+                g.slots.push_back({Field<std::uint64_t>(slot,sb::SlotHandle),Field<const void*>(slot,sb::SlotSharedData)!=nullptr,
+                    Field<std::uint8_t>(slot,sb::SlotUseCount),Field<bool>(slot,sb::SlotWaitingForRemove)});
+            }
+        }
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+namespace {
 // MessageBoxData offsets live in GameIDs.h. BSString is {char* data; u16 length; u16 capacity}.
 struct RawString {const char* data;std::uint16_t length;std::uint16_t capacity;std::uint32_t pad;};
 static_assert(sizeof(RawString)==0x10);
@@ -655,10 +830,8 @@ std::string Read(const RawString& s) {
     return text;
 }
 std::byte* CurrentMessage() {
-    auto* ui=RE::UI::GetSingleton();
-    if (!ui||!ui->GetMenuOpen(RE::BSFixedString("MessageBoxMenu"))) return nullptr;
-    const auto menu=ui->GetMenu(RE::BSFixedString("MessageBoxMenu"));
-    if (!menu) return nullptr;
+    const auto menu=fusionui::fo4::menurefs::Get("MessageBoxMenu");
+    if (!menu||!menu->OnStack()) return nullptr;
     return *reinterpret_cast<std::byte**>(reinterpret_cast<std::byte*>(menu.get())+ids::MessageBoxMenu::CurrentMessage.value());
 }
 
@@ -668,12 +841,18 @@ struct AnimState {
     std::map<std::uint64_t,AnimWatch> watches;
     using ProcessEvent=std::uint32_t (*)(void*,const RE::BSAnimationGraphEvent*,void*);
     // Per table: another plugin may hook only one of them.
-    ProcessEvent actorOriginal=nullptr,playerOriginal=nullptr;
+    ProcessEvent actorOriginal=nullptr,playerOriginal=nullptr,pipboyOriginal=nullptr;
     std::uintptr_t playerTable=0;
-    bool installed=false;
+    bool installed=false,pipboyInstalled=false;
+    // The hook stays installed once the load watch starts: skip the mutex while nothing records.
+    std::atomic_bool watching{false};
+    std::atomic<NativeWorldServices::AnimListener> listener{nullptr};
 };
 AnimState& Anim() {static auto* const state=new AnimState;return *state;}
 constexpr std::size_t kMaxBufferedAnimEvents=4096;
+constexpr std::uint32_t kPlayerRefId=0x14;
+const char* Tag(const RE::BSAnimationGraphEvent& event) {return event.tag.c_str()?event.tag.c_str():"";}
+const char* Payload(const RE::BSAnimationGraphEvent& event) {return event.payload.c_str()?event.payload.c_str():"";}
 // Graph events can arrive on animation job threads: copy and return quickly.
 std::uint32_t HookedAnimEvent(void* sink,const RE::BSAnimationGraphEvent* event,void* source) {
     auto& anim=Anim();
@@ -681,9 +860,11 @@ std::uint32_t HookedAnimEvent(void* sink,const RE::BSAnimationGraphEvent* event,
     const auto result=original(sink,event,source);
     if (!event) return result;
     const auto* ref=reinterpret_cast<const RE::TESObjectREFR*>(static_cast<std::byte*>(sink)-ids::AnimEvents::SinkInReference);
+    const auto id=ref->GetFormID();
+    if (const auto listener=anim.listener.load(std::memory_order_acquire);listener&&id==kPlayerRefId) listener("player",Tag(*event),Payload(*event));
+    if (!anim.watching.load(std::memory_order_acquire)) return result;
     std::scoped_lock lock(anim.mutex);
     if (anim.watches.empty()) return result;
-    const auto id=ref->GetFormID();
     for (auto& [watchId,watch]:anim.watches) {
         if (watch.formId!=id||watch.events.size()>=kMaxBufferedAnimEvents) continue;
         watch.events.push_back({std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-watch.started).count(),
@@ -696,6 +877,45 @@ bool PatchSlot(std::uintptr_t* table,std::size_t index,std::uintptr_t replacemen
     if (!VirtualProtect(&table[index],sizeof(void*),PAGE_EXECUTE_READWRITE,&previous)) return false;
     table[index]=replacement;
     VirtualProtect(&table[index],sizeof(void*),previous,&previous);
+    return true;
+}
+// What the Pip-Boy itself hears: it waits for pipboyClosed on the player's graphs.
+std::uint32_t HookedPipboyEvent(void* sink,const RE::BSAnimationGraphEvent* event,void* source) {
+    auto& anim=Anim();
+    const auto result=anim.pipboyOriginal(sink,event,source);
+    if (const auto listener=anim.listener.load(std::memory_order_acquire);listener&&event) listener("pipboy",Tag(*event),Payload(*event));
+    return result;
+}
+// Caller holds anim.mutex.
+bool InstallActorHook(AnimState& anim,std::string& error) {
+    if (anim.installed) return true;
+    // Actor and PlayerCharacter sink vtables share Actor::ProcessEvent in slot 1.
+    const auto expected=ids::AnimEvents::ActorProcessEvent.address();
+    auto* actorTable=reinterpret_cast<std::uintptr_t*>(ids::AnimEvents::ActorSinkVtable.address());
+    auto* playerTable=reinterpret_cast<std::uintptr_t*>(ids::AnimEvents::PlayerSinkVtable.address());
+    if (!Chainable(actorTable[1],expected)||!Chainable(playerTable[1],expected)) {
+        error="Animation event sink slot is not the expected engine function or another plugin's hook (the runtime differs)";
+        return false;
+    }
+    anim.actorOriginal=reinterpret_cast<AnimState::ProcessEvent>(actorTable[1]);
+    anim.playerOriginal=reinterpret_cast<AnimState::ProcessEvent>(playerTable[1]);
+    anim.playerTable=reinterpret_cast<std::uintptr_t>(playerTable);
+    if (!PatchSlot(actorTable,1,reinterpret_cast<std::uintptr_t>(&HookedAnimEvent))||
+        !PatchSlot(playerTable,1,reinterpret_cast<std::uintptr_t>(&HookedAnimEvent))) {error="vtable is not writable";return false;}
+    anim.installed=true;
+    REX::INFO("FusionMCP animation graph event hook installed");
+    return true;
+}
+bool InstallPipboyHook(AnimState& anim,std::string& error) {
+    if (anim.pipboyInstalled) return true;
+    auto* table=reinterpret_cast<std::uintptr_t*>(ids::Pipboy::SinkVtable.address());
+    if (!Chainable(table[1],ids::Pipboy::ProcessEvent.address())) {
+        error="PipboyManager event sink slot is not the expected engine function or another plugin's hook (the runtime differs)";
+        return false;
+    }
+    anim.pipboyOriginal=reinterpret_cast<AnimState::ProcessEvent>(table[1]);
+    if (!PatchSlot(table,1,reinterpret_cast<std::uintptr_t>(&HookedPipboyEvent))) {error="PipboyManager vtable is not writable";return false;}
+    anim.pipboyInstalled=true;
     return true;
 }
 }
@@ -724,9 +944,8 @@ bool NativeWorldServices::AnswerMessageBox(std::uint32_t button,std::string& err
     if (!tasks) {error="F4SE task interface unavailable";return false;}
     const auto press=ids::MessageBoxMenu::OnButtonPress.address();
     tasks->AddUITask([press,message,button] {
-        auto* ui=RE::UI::GetSingleton();
-        if (!ui||CurrentMessage()!=message) return;  // Answered or replaced meanwhile.
-        const auto menu=ui->GetMenu(RE::BSFixedString("MessageBoxMenu"));
+        if (CurrentMessage()!=message) return;  // Answered or replaced meanwhile.
+        const auto menu=fusionui::fo4::menurefs::Get("MessageBoxMenu");
         if (menu) reinterpret_cast<void(*)(RE::IMenu*,std::uint8_t)>(press)(menu.get(),static_cast<std::uint8_t>(button));
     });
     return true;
@@ -749,24 +968,20 @@ bool NativeWorldServices::StartAnimWatch(std::uint64_t watchId,std::uint32_t for
     if (!ref->Is(RE::ENUM_FORM_ID::kACHR)) {error="Animation event capture supports actors only";return false;}
     auto& anim=Anim();
     std::scoped_lock lock(anim.mutex);
-    if (!anim.installed) {
-        // Actor and PlayerCharacter sink vtables share Actor::ProcessEvent in slot 1.
-        const auto expected=ids::AnimEvents::ActorProcessEvent.address();
-        auto* actorTable=reinterpret_cast<std::uintptr_t*>(ids::AnimEvents::ActorSinkVtable.address());
-        auto* playerTable=reinterpret_cast<std::uintptr_t*>(ids::AnimEvents::PlayerSinkVtable.address());
-        if (!Chainable(actorTable[1],expected)||!Chainable(playerTable[1],expected)) {
-            error="Animation event sink slot is not the expected engine function or another plugin's hook (the runtime differs)";
-            return false;
-        }
-        anim.actorOriginal=reinterpret_cast<AnimState::ProcessEvent>(actorTable[1]);
-        anim.playerOriginal=reinterpret_cast<AnimState::ProcessEvent>(playerTable[1]);
-        anim.playerTable=reinterpret_cast<std::uintptr_t>(playerTable);
-        if (!PatchSlot(actorTable,1,reinterpret_cast<std::uintptr_t>(&HookedAnimEvent))||
-            !PatchSlot(playerTable,1,reinterpret_cast<std::uintptr_t>(&HookedAnimEvent))) {error="vtable is not writable";return false;}
-        anim.installed=true;
-        REX::INFO("FusionMCP animation graph event hook installed");
-    }
+    if (!InstallActorHook(anim,error)) return false;
     anim.watches[watchId]={formId,std::chrono::steady_clock::now(),{}};
+    anim.watching.store(true,std::memory_order_release);
+    return true;
+}
+bool NativeWorldServices::InstallAnimListener(AnimListener listener,std::string& error) {
+    if (slot_<0) {error="Animation graph events are not verified on this runtime";return false;}
+    auto& anim=Anim();
+    std::scoped_lock lock(anim.mutex);
+    // The Pip-Boy hook is optional: player events alone still show the swap.
+    std::string pipboyError;
+    if (!InstallPipboyHook(anim,pipboyError)) REX::WARN("FusionMCP load watch: {}",pipboyError);
+    if (!InstallActorHook(anim,error)) return false;
+    anim.listener.store(listener,std::memory_order_release);
     return true;
 }
 std::vector<AnimEvent> NativeWorldServices::DrainAnimWatch(std::uint64_t watchId) {
@@ -779,6 +994,7 @@ void NativeWorldServices::StopAnimWatch(std::uint64_t watchId) {
     auto& anim=Anim();
     std::scoped_lock lock(anim.mutex);
     anim.watches.erase(watchId);
+    anim.watching.store(!anim.watches.empty(),std::memory_order_release);
 }
 
 namespace {

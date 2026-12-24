@@ -234,6 +234,12 @@ std::optional<std::uint64_t> FrameCapture::OnPresent() noexcept {
     return std::nullopt;
 }
 
+bool FrameCapture::IncludesUi(std::uint64_t id) const {
+    std::scoped_lock lock(mutex_);
+    const auto it=entries_.find(id);
+    return it!=entries_.end()&&it->second.options.includeUi;
+}
+
 void FrameCapture::Deliver(std::uint64_t id,RawFrame frame) {
     std::scoped_lock lock(mutex_);
     const auto it=entries_.find(id);

@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace fusionmcp::runtime {
-// Index into per-runtime RVA tables: 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240.
+// Index into per-runtime RVA tables: 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240, 3 = 1.10.984.
 class NativeWorldServices final : public WorldServices {
 public:
     explicit NativeWorldServices(int runtimeSlot) noexcept:slot_(runtimeSlot) {}
@@ -28,6 +28,8 @@ public:
     bool FaceReference(std::uint32_t formId,std::string& error) override;
     bool SetControl(Control control,bool held,std::string& error) override;
     void ReleaseAllControls() override;
+    bool SendButton(KeyDevice device,std::uint32_t idCode,bool down,float heldSecs,std::string& error) override;
+    bool PlayerSprinting() override;
     bool HudVisible() override;
     bool SetHudVisible(bool visible) override;
     std::vector<GraphVariable> GraphVariables(std::uint32_t formId,const std::vector<std::string>& names,std::string& error) override;
@@ -36,6 +38,7 @@ public:
     void StopAnimWatch(std::uint64_t watchId) override;
     GlobalInfo ReadGlobal(std::uint32_t formId) override;
     bool WriteGlobal(std::uint32_t formId,float value,std::string& error) override;
+    bool ReloadSettings() override;
     std::uint32_t GameHourGlobal() override;
     CameraSnapshot SampleCamera() override;
     bool SetFreeCameraPose(const CameraPose& pose,std::string& error) override;
@@ -49,6 +52,15 @@ public:
     std::vector<ActiveClip> ActiveClips(std::uint32_t formId,std::size_t limit,bool& truncated,std::string& error) override;
     WeaponAttachment EquippedWeapon3D(std::uint32_t formId,bool firstPerson) override;
     std::optional<WeaponCullState> WeaponCull(std::uint32_t formId,std::string& error) override;
+    std::optional<PipboyStatus> Pipboy(std::string& error) override;
+    std::optional<InputEnableState> InputEnable(std::string& error) override;
+    std::optional<HudModes> HudModeStack(std::string& error) override;
+    std::vector<SubgraphLoad> Subgraphs(std::string& error) override;
+    std::vector<GraphSwaps> GraphSwapData(std::uint32_t formId,std::string& error) override;
+    // Passive listener for graph events the player and the PipboyManager receive (source "player" / "pipboy").
+    // Any thread, so it must only copy. Installs the vtable hooks once; anim.watch shares the player one.
+    using AnimListener=void (*)(const char* source,const char* tag,const char* payload);
+    bool InstallAnimListener(AnimListener listener,std::string& error);
 private:
     bool InstallInputHook(std::string& error);
     int slot_;

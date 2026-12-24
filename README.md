@@ -14,6 +14,7 @@ required by the host. Transport is off by default and listens on IPv4 loopback o
 | `fusionmcp.console.execute` | Typed form of `console.run`: `{command, target?, arguments?, waitMs?}` assembled into one quoted statement. |
 | `fusionmcp.global.get` / `fusionmcp.global.set` | `{global}` / `{global, value}`: a GLOB by EditorID, runtime FormID or FormKey, read or written directly (no script compiler). Constant globals are refused, as the console refuses them. |
 | `fusionmcp.time.set` | `{hour}` 0..<24: the Calendar's GameHour global, directly. |
+| `fusionmcp.settings.reload` | `{}`: every Fusion mod reads its settings files again. Call it after editing a TOML in `Data/F4SE/Plugins`; otherwise they are read at start and after a save made in the game. |
 | `fusionmcp.game.readiness` | Read-only single sample of menu/player/cell/3D state. Not a load barrier. |
 | `fusionmcp.saves.list` | Saves newest first. |
 | `fusionmcp.saves.load` | Mutating. Exact save stem; returns a transaction in phase `dispatched`. |
@@ -25,7 +26,8 @@ required by the host. Transport is off by default and listens on IPv4 loopback o
 | `fusionmcp.world.spawn` | Mutating, async. Engine `PlaceAtMe`; returns the new references found near the anchor. |
 | `fusionmcp.ui.menus`, `fusionmcp.ui.messagebox.answer` | Open menus and the visible message box; answer it by button index or label. |
 | `fusionmcp.camera.state` / `mode` / `look` | Camera mode, player yaw/pitch, look-at-reference. |
-| `fusionmcp.input.hold` | Mutating, async. Synthetic button events prepended to the engine's own per-frame `PlayerControls` input pass. |
+| `fusionmcp.input.hold` | Mutating, async. Synthetic button events prepended to the engine's own per-frame `PlayerControls` input pass. Put `sprint` in the same call as `forward`: it is pressed once the player moves and again until the engine sprints, and the result adds `sprinted` (the engine's sprint state) and `topSpeedMps` (distance covered over 0.5 s). Third person in power armor sprints only after its start animation, about 1.1 s in. |
+| `fusionmcp.input.key` | Mutating, async. One key or pad button through the engine's input queue (`BSInputEventQueue::AddButtonEvent`, the call the devices make), so open menus get it as well as player controls, mapped in the current input context: the key does what the game's binding for it does there. `key` is a name (Enter, Tab, Escape, Space, arrows, F1-F12, A-Z, 0-9 …; with `device:"gamepad"` A, B, X, Y, Start, Back, LB, RB, LT, RT, LS, RS, DPadUp …) or a virtual-key code. Pressed at once, a held event on each owner pass, released after `durationMs` (default 100) with that held time. |
 | `fusionmcp.wait.until` | Async condition barrier (world ready, menus, message box, 3D, combat, death, distance). |
 | `fusionmcp.anim.variables`, `fusionmcp.anim.watch` | Animation graph variables and recorded graph events of a reference. |
 | `fusionmcp.anim.active_clips` | Read-only. Clip generators on the active branch of each behaviour graph of a reference, plus the equipped weapon's 1P/3P graphs: animation file, behaviour file, playback speed, local time. |
@@ -130,6 +132,17 @@ transport. Disconnects do not stop admitted operations from progressing or timin
 out. Shutdown disables admission, marks outstanding work terminal, and keeps owner
 retirement wakes alive until provider cancellation acknowledges cleanup. A stalled
 provider remains leased and BUSY; stopping the listener never grants DLL unload.
+
+## FusionMCP.toml
+
+Lives next to the DLL at `Data/F4SE/Plugins/FusionMCP.toml`. All changes need a game restart. A missing or invalid file reads as all defaults. No in-game settings page edits it.
+
+* Enable the server (`[MCP] Enabled = false`) - Starts the local MCP server. Off by default; nothing listens until you turn it on. It binds 127.0.0.1 only and needs no token.
+* Allow changes (`[MCP] AllowMutations = false`) - Lets clients run commands that change the game (console commands, settings writes, queued captures). Read-only tools work without it.
+* Port (`[MCP] Port = 8922`) - TCP port on 127.0.0.1, 1 to 65535. An invalid value disables the server. The `FUSIONMCP_PORT` environment variable overrides it, which is how to run several game instances.
+* Idle quit (`[MCP] IdleQuitMinutes = 0`) - Quits the game cleanly when no MCP request arrives for this many minutes. 1 to 1440; 0 is off. The `fusionmcp.watchdog` tool can arm or disarm it for one session.
+* Load RenderDoc (`[RenderDoc] Load = false`, `DllPath = 'C:\Program Files\RenderDoc\renderdoc.dll'`) - Loads RenderDoc at plugin load, before the D3D device exists, for the `fusionmcp.renderdoc.*` tools. Leave off if another plugin already loads it. `DllPath` is the full path to `renderdoc.dll`.
+* Load watch (`[LoadWatch] Enabled = true`) - Passive logging into `FusionMCP.log` that works even when the server is off. It records the player's equips, shared subgraph loads, Pip-Boy open and close, menus, HUD visibility and modes, input-enable layers and weapon-loading flags (`[load watch]` lines), and writes a full state dump 3 seconds after every Pip-Boy close.
 
 ## More
 

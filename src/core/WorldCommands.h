@@ -5,6 +5,7 @@
 #include "core/GameServices.h"
 #include "core/Json.h"
 #include "core/RequestBroker.h"
+#include "core/SprintInput.h"
 #include "core/WorldServices.h"
 #include <fusionmcp/ProviderAPI.h>
 #include <map>
@@ -18,6 +19,7 @@ class WorldCommands {
 public:
     static constexpr std::size_t kMaxAnimEvents=500;
     static constexpr auto kDefaultWait=std::chrono::milliseconds(30000);
+    static constexpr auto kKeyTap=std::chrono::milliseconds(100);
     static constexpr unsigned kStableSamples=2;
     static constexpr std::uint32_t kPlayerRef=0x14;
     static constexpr auto kSpawnWindow=std::chrono::milliseconds(5000);
@@ -34,11 +36,15 @@ public:
     std::optional<FUSIONMCP_Status> Poll(const std::string& operation,FUSIONMCP_WriteFn writer,void* sink);
     bool Cancel(const std::string& operation);
 private:
-    enum class Kind {Hold,Wait,Watch,Spawn};
+    enum class Kind {Hold,Key,Wait,Watch,Spawn};
     struct Operation {
         Kind kind=Kind::Hold;
         RequestTime started,deadline;
         std::vector<Control> controls;
+        KeyDevice device=KeyDevice::Keyboard;
+        std::uint32_t idCode=0;
+        bool sprint=false,sprinted=false;
+        SpeedTrack speed;
         std::string condition,menu;
         std::uint32_t target=0;
         float radius=0;

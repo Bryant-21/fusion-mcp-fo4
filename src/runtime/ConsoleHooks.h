@@ -8,7 +8,7 @@ namespace fusionmcp::runtime {
 //  - ConsoleLog::Print -> ConsoleLog::AddString (every console print) to feed capture;
 //  - Console::ExecuteCommand's echo of the raw line, which the engine passes as a
 //    printf format, to print it through "%s" instead (a '%' in a line is then safe).
-// runtimeSlot: 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240. Call once at plugin load.
+// runtimeSlot: 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240, 3 = 1.10.984. Call once at plugin load.
 bool InstallConsoleHooks(int runtimeSlot,ConsoleCapture& capture,std::string& detail);
 bool ConsolePrintHooked() noexcept;
 bool ConsoleEchoHooked() noexcept;

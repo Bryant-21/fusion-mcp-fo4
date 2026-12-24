@@ -53,28 +53,31 @@ const Family kFamilies[]={
     {"f4fs.feature","F4FS features. list/get: render-owner module metadata (copied snapshot). menu: the END-menu feature cards "
         "{id, name, page, on, forced, replaced, forcedBy, masters, inOffPreset}. set {id, enabled, persist?}: switch a menu card exactly "
         "as its switch does (masters, remembered values, preset follow-up); fails with forced when the GI mode or Advanced Lighting "
-        "owns it and names the owner key.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["list","get","menu","set"],"default":"list"},"id":{"type":"string","maxLength":128},"enabled":{"type":"boolean"},"persist":{"type":"boolean"}},"additionalProperties":false})",
+        "owns it and names the owner key. open {id?}: open the END menu, at the card of menu feature id when given; close: close it.",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["list","get","menu","set","open","close"],"default":"list"},"id":{"type":"string","maxLength":128},"enabled":{"type":"boolean"},"persist":{"type":"boolean"}},"additionalProperties":false})",
         {"set"}},
     {"f4fs.inspect","F4FS provider status, copied frame state, polling of an F4FS request id returned by a queued f4fs.* action "
         "(kind=request, requestId), or GPU zone timings (kind=perf, frames 0..240: the [Overlay] iMode=1 ring; available=false with the "
-        "reason when timing is off). Cancellation only stops queued work; a started command may have applied.",
-        R"({"type":"object","properties":{"kind":{"type":"string","enum":["status","state","request","perf"],"default":"status"},"action":{"type":"string","enum":["get","cancel"],"default":"get"},"requestId":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":0,"maximum":240}},"additionalProperties":false})",
+        "reason when timing is off), or the profiler rows (kind=profiler: CPU zones, per-hook CPU with calls per frame and GPU zones "
+        "as p50/p95/max, as the CSV dump has them; needs Profiler.bEnabled). Cancellation only stops queued work; a started command may have applied.",
+        R"({"type":"object","properties":{"kind":{"type":"string","enum":["status","state","request","perf","profiler"],"default":"status"},"action":{"type":"string","enum":["get","cancel"],"default":"get"},"requestId":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":0,"maximum":240}},"additionalProperties":false})",
         {"cancel"}},
     {"f4fs.shadercache","F4FS shader replacement statistics (copied snapshot). Cache deletion and compilation are unsupported.",
         R"({"type":"object","properties":{"action":{"type":"string","enum":["inspect"],"default":"inspect"}},"additionalProperties":false})",{}},
     {"f4fs.capture","F4FS capture owners. status/list read; queue runs an F4FS capture set; renderdoc asks F4FS's RenderDoc owner for a "
         "scoped RTGI/RT-frame capture (D3D12 interop aware). Whole-frame RenderDoc captures, status and the written .rdc list are fusionmcp.renderdoc.*. "
-        "A queued result means the owner accepted it, not that an artifact exists; poll f4fs.inspect kind=request.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["status","list","queue","renderdoc"],"default":"status"},"set":{"type":"string","enum":["OpenPBR","PostTonemap","Skylighting","SSGI","SSGI-Instrument","Reflection","WorldProbes","TransportBake","ScreenSpaceShadows","FarFieldShadows"]},"frames":{"type":"integer","minimum":1,"maximum":120,"default":1},"scope":{"type":"string","enum":["rtgi","rtframe"],"default":"rtgi"}},"additionalProperties":false})",
-        {"queue","renderdoc"}},
+        "A queued result means the owner accepted it, not that an artifact exists; poll f4fs.inspect kind=request. "
+        "screenshot {stem?, format?}: one PNG of the next presented frame into the Screenshot folder's Remote subfolder; the reply "
+        "carries shotId and the path, so poll screenshot_status {shotId?} until written=true.",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["status","list","queue","renderdoc","screenshot","screenshot_status"],"default":"status"},"set":{"type":"string","enum":["OpenPBR","PostTonemap","Skylighting","SSGI","SSGI-Instrument","Reflection","WorldProbes","TransportBake","ScreenSpaceShadows","FarFieldShadows"]},"frames":{"type":"integer","minimum":1,"maximum":120,"default":1},"scope":{"type":"string","enum":["rtgi","rtframe","present"],"default":"rtgi"},"stem":{"type":"string","minLength":1,"maxLength":68},"format":{"type":"string","enum":["png"],"default":"png"},"shotId":{"type":"integer","minimum":1}},"additionalProperties":false})",
+        {"queue","renderdoc","screenshot"}},
     {"f4fs.settings","F4FS INI settings as the END menu edits them. list {section?, filter?, offset?, limit?} returns each key's type, "
         "range or choices, current and default value and applies (live = next frame, session_load, restart with restartReason). "
         "get {key: Section.sKey}. set {key, value, persist?} validates like the menu, applies dependency forcing (reported in forced) "
         "and returns previous/value/effective/requiresRestart; not persisted unless persist. revert restores every key set this "
         "session. save persists the current INI. Errors: unknown_key, invalid_value, read_only, forced (owned by the GI mode or "
         "Advanced Lighting; the message names the owner key). Older F4FS builds only know Frame.fGameFrameCap and HighFps.bInstrument.",
-        R"({"type":"object","properties":{"action":{"type":"string","enum":["list","get","set","revert","revert_all","save"],"default":"get"},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"oneOf":[{"type":"number"},{"type":"boolean"},{"type":"string","maxLength":256}]},"persist":{"type":"boolean"},"section":{"type":"string","maxLength":64},"filter":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false})",
+        R"({"type":"object","properties":{"action":{"type":"string","enum":["list","get","set","revert","revert_all","save"],"default":"get"},"key":{"type":"string","minLength":1,"maxLength":128},"value":{"oneOf":[{"type":"number"},{"type":"boolean"},{"type":"string","maxLength":256}]},"persist":{"type":"boolean"},"section":{"type":"string","maxLength":128},"filter":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false})",
         {"set","revert","revert_all","save"}},
 };
 }

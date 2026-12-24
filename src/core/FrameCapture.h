@@ -55,6 +55,7 @@ public:
     struct Options {
         std::string label;                          // appended to the file name (sanitised)
         std::shared_ptr<const StatsOptions> stats;  // region statistics of the same frame
+        bool includeUi=false;                       // copy after the chained Present, once inner Present hooks drew their UI
     };
     struct Status {
         State state=State::Failed;
@@ -88,6 +89,8 @@ public:
     // Render thread, once per game Present. Returns the request to copy from
     // this frame, if one is waiting. Cheap when nothing is requested.
     std::optional<std::uint64_t> OnPresent() noexcept;
+    // Render thread: Options::includeUi of a request OnPresent returned.
+    bool IncludesUi(std::uint64_t id) const;
     // Render thread: the copied pixels (queued for encoding) or why it failed.
     void Deliver(std::uint64_t id,RawFrame frame);
     void Fail(std::uint64_t id,std::string code,std::string message);

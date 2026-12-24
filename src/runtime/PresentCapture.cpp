@@ -129,19 +129,79 @@ void TryFinishReadback(FrameCapture& capture) {
     capture.Deliver(id,std::move(frame));
 }
 
-HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain,UINT sync,UINT flags) {
-    // The slot is shared by every chain of this class; only the game's chain is captured.
-    if (auto* capture=target.load(std::memory_order_acquire);capture&&chain==GameSwapChain()) {
-        std::uint64_t failing=0;
-        try {
-            if (pending.staging) {failing=pending.id;TryFinishReadback(*capture);}
-            if (const auto id=capture->OnPresent()) {failing=*id;BeginCopy(*capture,chain,*id);}
-        } catch (...) {
-            pending={};
-            if (failing) capture->Fail(failing,"capture_failed","Frame readback raised an exception");
-        }
+// Render-thread work for one request; a throw fails that request instead of the frame.
+template<class Fn> void Guarded(FrameCapture& capture,Fn&& work) {
+    std::uint64_t failing=0;
+    try {work(failing);}
+    catch (...) {
+        pending={};
+        if (failing) capture.Fail(failing,"capture_failed","Frame readback raised an exception");
     }
-    return originalPresent.load(std::memory_order_acquire)(chain,sync,flags);
+}
+
+// includeUi: Present hooks installed before ours (fusionui draws its UI in one) run inside the
+// chained call, so their drawing is only in the buffer after it returns. That holds for the F4FS
+// proxy's fake backbuffer and a blt-model DISCARD chain.
+// shortcut: blt-model DISCARD leaves buffer 0 formally undefined after Present (kept in practice);
+// if captures come back black or stale, use CopyThroughTestPresent there too.
+void BeginCopyAfterPresent(FrameCapture& capture,IDXGISwapChain* chain,std::uint64_t id,HRESULT presented) {
+    if (FAILED(presented)) {capture.Fail(id,"capture_failed","Present failed (hr="+Hex(presented)+")");return;}
+    BeginCopy(capture,chain,id);
+}
+
+bool IsFlipModel(IDXGISwapChain* chain) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    return SUCCEEDED(chain->GetDesc(&desc))&&(desc.SwapEffect==DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL||desc.SwapEffect==DXGI_SWAP_EFFECT_FLIP_DISCARD);
+}
+
+// A flip-model chain has moved buffer 0 on once Present returns. Instead the hooks below run once with
+// DXGI_PRESENT_TEST (they draw into buffer 0, nothing is shown), buffer 0 is copied, and the frame as it
+// was before them is put back so the real Present draws their UI once, not twice.
+// shortcut: the hooks below run twice on a capture frame (FusionUI's perf ring sees one extra Present);
+// if that matters, hook beneath them instead (inline detour of dxgi's Present).
+void CopyThroughTestPresent(FrameCapture& capture,IDXGISwapChain* chain,PresentFn present,std::uint64_t id) {
+    ComPtr<ID3D11Texture2D> buffer;
+    if (const auto hr=chain->GetBuffer(0,IID_PPV_ARGS(&buffer));FAILED(hr)||!buffer) {
+        capture.Fail(id,"capture_failed","The swap chain refused GetBuffer(0) (hr="+Hex(hr)+")");
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    buffer->GetDesc(&desc);
+    desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=0;desc.CPUAccessFlags=0;desc.MiscFlags=0;
+    ComPtr<ID3D11Device> device;
+    buffer->GetDevice(&device);
+    ComPtr<ID3D11DeviceContext> context;
+    if (device) device->GetImmediateContext(&context);
+    ComPtr<ID3D11Texture2D> beforeUi;
+    if (!context||FAILED(device->CreateTexture2D(&desc,nullptr,&beforeUi))) {
+        capture.Fail(id,"capture_failed","Could not create a texture to hold the frame before the UI");
+        return;
+    }
+    context->CopyResource(beforeUi.Get(),buffer.Get());
+    const auto hr=present(chain,0,DXGI_PRESENT_TEST);
+    if (SUCCEEDED(hr)) BeginCopy(capture,chain,id);
+    context->CopyResource(buffer.Get(),beforeUi.Get());
+    if (FAILED(hr)) capture.Fail(id,"unsupported","includeUi on a flip-model swap chain needs a test Present, which failed (hr="+Hex(hr)+")");
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain,UINT sync,UINT flags) {
+    const auto present=originalPresent.load(std::memory_order_acquire);
+    auto* capture=target.load(std::memory_order_acquire);
+    // The slot is shared by every chain of this class; only the game's chain is captured.
+    if (!capture||chain!=GameSwapChain()) return present(chain,sync,flags);
+    std::uint64_t afterPresent=0;
+    Guarded(*capture,[&](std::uint64_t& failing) {
+        if (pending.staging) {failing=pending.id;TryFinishReadback(*capture);}
+        if (const auto id=capture->OnPresent()) {
+            failing=*id;
+            if (!capture->IncludesUi(*id)) BeginCopy(*capture,chain,*id);
+            else if (IsFlipModel(chain)) CopyThroughTestPresent(*capture,chain,present,*id);
+            else afterPresent=*id;
+        }
+    });
+    const auto hr=present(chain,sync,flags);
+    if (afterPresent) Guarded(*capture,[&](std::uint64_t& failing) {failing=afterPresent;BeginCopyAfterPresent(*capture,chain,afterPresent,hr);});
+    return hr;
 }
 }
 

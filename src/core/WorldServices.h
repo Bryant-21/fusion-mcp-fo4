@@ -130,8 +130,46 @@ struct WeaponCullState {
     std::uint8_t cullCounter=0;               // MiddleHighProcessData::weaponCullCounter, raw
     bool subgraphLoaded=false,loadingWeaponSet=false,itemEquipQueued=false;
 };
+// PipboyManager flags. A close stays `closing` until the 1P graph sends pipboyClosed.
+struct PipboyStatus {
+    bool active=false;           // PipboyManager::QPipboyActive
+    bool opening=false,closing=false,raising=false,menuCloseQueued=false,examineMode=false;
+    std::string menuToOpen,openAnimEvent,closeAnimEvent;
+    std::int32_t loweringReason=0;
+    FormInfo itemAnimOnClose;    // Item equipped from the Pip-Boy whose animation plays on close.
+};
+// BSInputEnableManager: a set bit is an enabled event. A layer clears the bits it disables; the cached flags
+// combine every layer (kMainFour 0x100 gates the Pip-Boy).
+struct InputLayer {std::uint32_t index=0;std::string name;std::uint32_t userEvents=0,otherEvents=0;};
+struct InputEnableState {std::uint32_t userEvents=0,otherEvents=0;std::vector<InputLayer> disabling;};
+// HUDMenu's HUD-mode stack. PipboyMenu pushes "Pipboy" in its constructor and pops it only in its destructor,
+// so a Pip-Boy menu object that outlives its close keeps the HUD hidden.
+struct HudModes {std::vector<std::string> modes;std::uintptr_t pipboyMenu=0;std::int32_t pipboyMenuRefs=0;};
+// One BSSubBehaviorGraphSingleton entry: a shared subgraph (weapon or Pip-Boy behaviour set) loaded or loading.
+struct SubgraphLoad {
+    std::uint64_t handle=0,identifier=0;
+    std::string graph;
+    std::vector<std::string> behaviorFiles;   // Root behaviour first; bounded.
+    std::uint32_t behaviorFileCount=0,animationPathCount=0;
+    bool finished=false,foundFilenames=false; // foundFilenames: AnimTextData listed this subgraph's files.
+    std::uint16_t useCount=0;
+    std::uint8_t slotId=0;
+    std::int32_t taskState=-1,queuedState=-1; // IOTask eState of the data and of its queued file handles; -1 none.
+};
+// One subgraph a behaviour graph can swap to; loaded = its shared data is linked into the graph.
+struct GraphSwapSlot {std::uint64_t handle=0;bool loaded=false;std::uint8_t useCount=0;bool waitingForRemove=false;};
+struct GraphSwaps {
+    std::string source;          // actor (the reference's current graph manager), weapon_1p, weapon_3p
+    std::uint32_t graphIndex=0;
+    bool activeGraph=false;
+    std::string graph;           // Root behaviour node name
+    std::vector<GraphSwapSlot> slots;
+};
 // Player controls, delivered as engine button events re-sent every frame while held.
 enum class Control {Forward,Back,StrafeLeft,StrafeRight,Jump,Sprint,Sneak,Activate,Reload,Fire,Aim,ReadyWeapon};
+// A raw key or pad button: idCode is the engine's button id (Windows virtual-key code on the keyboard,
+// XInput button mask on the pad, 9/10 for the triggers).
+enum class KeyDevice {Keyboard,Gamepad};
 
 class WorldServices {
 public:
@@ -152,6 +190,11 @@ public:
     // Held until released; the adapter re-applies held controls every frame.
     virtual bool SetControl(Control control,bool held,std::string& error)=0;
     virtual void ReleaseAllControls()=0;
+    // One button event into the engine's input queue, which every input receiver reads (open menus too).
+    // down=false is the release; heldSecs is how long it was down.
+    virtual bool SendButton(KeyDevice device,std::uint32_t idCode,bool down,float heldSecs,std::string& error)=0;
+    // The engine reports the player sprinting and still wants it to.
+    virtual bool PlayerSprinting()=0;
     virtual bool HudVisible()=0;
     virtual bool SetHudVisible(bool visible)=0;
     virtual std::vector<GraphVariable> GraphVariables(std::uint32_t formId,const std::vector<std::string>& names,std::string& error)=0;
@@ -170,9 +213,19 @@ public:
     virtual WeaponAttachment EquippedWeapon3D(std::uint32_t formId,bool firstPerson) {(void)formId;(void)firstPerson;return {};}
     virtual std::optional<WeaponCullState> WeaponCull(std::uint32_t formId,std::string& error) {
         (void)formId;error="Weapon cull state is unavailable";return std::nullopt;}
+    virtual std::optional<PipboyStatus> Pipboy(std::string& error) {error="Pip-Boy state is unavailable";return std::nullopt;}
+    virtual std::optional<InputEnableState> InputEnable(std::string& error) {error="Input layers are unavailable";return std::nullopt;}
+    virtual std::optional<HudModes> HudModeStack(std::string& error) {error="HUD modes are unavailable";return std::nullopt;}
+    // Every entry of the engine's shared subgraph map, under its lock.
+    virtual std::vector<SubgraphLoad> Subgraphs(std::string& error) {error="Subgraph state is unavailable";return {};}
+    // Swap slots of every behaviour graph of a reference (and the player's weapon graphs).
+    virtual std::vector<GraphSwaps> GraphSwapData(std::uint32_t formId,std::string& error) {
+        (void)formId;error="Graph swap data is unavailable";return {};}
     // TESGlobal values, read and written directly (no script compiler).
     virtual GlobalInfo ReadGlobal(std::uint32_t formId) {(void)formId;return {};}
     virtual bool WriteGlobal(std::uint32_t formId,float value,std::string& error) {(void)formId;(void)value;error="Globals are unavailable";return false;}
+    // Every Fusion mod's settings files are read again.
+    virtual bool ReloadSettings() {return false;}
     // The Calendar's GameHour global; 0 when unavailable.
     virtual std::uint32_t GameHourGlobal() {return 0;}
     virtual CameraSnapshot SampleCamera() {return {};}

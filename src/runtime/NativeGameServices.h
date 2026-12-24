@@ -14,7 +14,7 @@ namespace fusionmcp::runtime {
 // engine read and call in this adapter is refused on other runtimes.
 bool ConsoleVerifiedRuntime(const REL::Version& runtime) noexcept;
 
-// 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240, -1 otherwise.
+// 0 = 1.10.163, 1 = 1.11.221, 2 = 1.11.240, 3 = 1.10.984, -1 otherwise.
 int VerifiedRuntimeSlot(const REL::Version& runtime) noexcept;
 
 class NativeGameServices final : public GameServices {
@@ -22,6 +22,7 @@ public:
     NativeGameServices(bool runtimeVerified,int runtimeSlot);
     bool ConsoleSupported() const noexcept override {return runtimeVerified_;}
     WorldServices* World() noexcept override {return world_.get();}
+    NativeWorldServices* NativeWorld() noexcept {return world_.get();}
     // Created on verified runtimes; the present hook marks it installed.
     FrameCapture* Frames() noexcept override {return frames_.get();}
     std::vector<FileEntry> ListLogs() override;

@@ -5,6 +5,7 @@
 #include "runtime/NativeGameServices.h"
 #include "core/ConsoleCatalog.h"
 #include "runtime/ConsoleHooks.h"
+#include "fusionui/fo4/MenuRefs.h"
 #include <Windows.h>
 #include <ShlObj.h>
 #include <algorithm>
@@ -44,13 +45,14 @@ std::string Lower(std::string text) {
 }
 
 // Console::ExecuteCommand and ConsoleLog ids are present for these runtimes in
-// redb (official 1.10.155 PDB; Address Library rows for 1.10.163, 1.11.221 and
-// 1.11.240). NG 1.10.98x and earlier AE builds are unverified there.
+// redb (Address Library rows for 1.10.163, 1.10.984, 1.11.221 and
+// 1.11.240). NG 1.10.980 and earlier AE builds are unverified there.
 bool ConsoleVerifiedRuntime(const REL::Version& runtime) noexcept {return VerifiedRuntimeSlot(runtime)>=0;}
 int VerifiedRuntimeSlot(const REL::Version& runtime) noexcept {
     if (runtime==REL::Version{1,10,163,0}) return 0;
     if (runtime==REL::Version{1,11,221,0}) return 1;
     if (runtime==REL::Version{1,11,240,0}) return 2;
+    if (runtime==REL::Version{1,10,984,0}) return 3;
     return -1;
 }
 namespace {
@@ -187,8 +189,8 @@ ReadinessSample NativeGameServices::SampleReadiness() {
     auto* player=RE::PlayerCharacter::GetSingleton();
     auto* cell=player?player->GetParentCell():nullptr;
     sample.sampled=true;
-    sample.loadingMenuOpen=ui->GetMenuOpen<RE::LoadingMenu>();
-    sample.mainMenuOpen=ui->GetMenuOpen<RE::MainMenu>();
+    sample.loadingMenuOpen=fusionui::fo4::menurefs::IsOpen<RE::LoadingMenu>();
+    sample.mainMenuOpen=fusionui::fo4::menurefs::IsOpen<RE::MainMenu>();
     sample.playerPresent=player!=nullptr;
     sample.parentCellAttached=cell&&cell->IsAttached();
     sample.player3DLoaded=player&&player->Get3D();
