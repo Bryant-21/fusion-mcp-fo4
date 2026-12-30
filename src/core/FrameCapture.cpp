@@ -2,7 +2,8 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <dxgiformat.h>
-#include "FrameCapture.h"
+#include "core/FrameCapture.h"
+#include "core/FrameBurst.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -123,7 +124,7 @@ bool WriteFramePng(const RawFrame& frame,const std::filesystem::path& path,std::
 }
 
 FrameCapture::FrameCapture(std::filesystem::path directory,RequestBroker::NowFn now,Limits limits)
-    :directory_(std::move(directory)),now_(std::move(now)),limits_(limits),worker_([this](std::stop_token stop){Work(stop);}) {}
+    :burst_(std::make_unique<FrameBurst>()),directory_(std::move(directory)),now_(std::move(now)),limits_(limits),worker_([this](std::stop_token stop){Work(stop);}) {}
 FrameCapture::~FrameCapture() {
     worker_.request_stop();
     wake_.notify_all();
@@ -253,7 +254,7 @@ void FrameCapture::Deliver(std::uint64_t id,RawFrame frame) {
     entry.phase=Phase::Encoding;
     entry.since=now_();
     entry.status.name=FileName(id,entry.options.label);
-    entry.status.path=(directory_/entry.status.name).string();
+    entry.status.path=directory_/entry.status.name;
     jobs_.push_back({id,std::move(frame),directory_/entry.status.name,entry.options.stats});
     ++encoding_;
     wake_.notify_one();
@@ -280,7 +281,7 @@ void FrameCapture::Work(std::stop_token stop) {
         if (job.stats) stats=ComputeFrameStats(job.frame,*job.stats);
         std::filesystem::create_directories(job.path.parent_path(),ignored);
         const bool written=WriteFramePng(job.frame,job.path,error);
-        auto info=written?InspectPng(job.path.string()):ArtifactInfo{};
+        auto info=written?InspectPng(job.path):ArtifactInfo{};
         if (!written) info.error=error;
         std::scoped_lock lock(mutex_);
         --encoding_;
@@ -305,7 +306,7 @@ std::vector<FileEntry> FrameCapture::Files() const {
         const auto bytes=it->file_size(error);
         const auto modified=it->last_write_time(error).time_since_epoch().count();
         if (error) {error.clear();continue;}
-        files.push_back({name,it->path().string(),bytes,modified});
+        files.push_back({name,it->path(),bytes,modified});
         if (files.size()>=4096) break;
     }
     return files;

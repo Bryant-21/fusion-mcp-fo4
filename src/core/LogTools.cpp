@@ -7,7 +7,7 @@
 namespace fusionmcp {
 namespace {
 char Fold(char c) {return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));}
-std::uint64_t FileSize(const std::string& path) {
+std::uint64_t FileSize(const std::filesystem::path& path) {
     std::error_code error;
     const auto size=std::filesystem::file_size(std::filesystem::path(path),error);
     return error?0:size;

@@ -3,6 +3,9 @@
 #include <F4SE/F4SE.h>
 #include <RE/Fallout.h>
 #include "runtime/NativeWorldServices.h"
+#include <RE/A/ActorMover.h>
+#include <RE/B/BSPathingLocation.h>
+#include <RE/B/BSPathingSolution.h>
 #include "GameIDs.h"
 #include "core/HookChain.h"
 #include "core/SprintInput.h"
@@ -91,9 +94,14 @@ RefInfo DescribeRef(RE::TESObjectREFR* ref) {
     r.formId=ref->GetFormID();
     r.base=Describe(ref->GetObjectReference());
     if (const auto* name=ref->GetDisplayFullName()) r.name=Printable(name);
-    if (auto* cell=ref->GetParentCell()) {
+    // As the engine's GetWorldSpace: a persistent reference far away has only the cell it is saved in.
+    auto* cell=ref->GetParentCell();
+    if (!cell) cell=ref->GetSaveParentCell();
+    if (cell) {
         r.cell=Printable(cell->GetFormEditorID()?cell->GetFormEditorID():"");
         if (cell->IsExterior()&&cell->worldSpace) r.worldspace=Printable(cell->worldSpace->GetFormEditorID()?cell->worldSpace->GetFormEditorID():"");
+        if (!cell->IsExterior()) r.space=cell->GetFormID();
+        else if (cell->worldSpace) r.space=cell->worldSpace->GetFormID();
     }
     const auto& data=ref->data;
     r.position={data.location.x,data.location.y,data.location.z};
@@ -403,6 +411,305 @@ bool NativeWorldServices::WriteGlobal(std::uint32_t formId,float value,std::stri
     global->value=value;
     return true;
 }
+namespace {
+struct QuestWatch final : RE::BSTEventSink<RE::TESQuestStageEvent>,RE::BSTEventSink<RE::TESQuestStartStopEvent> {
+    QuestLog log;
+    void Add(const char* kind,std::uint32_t questId,std::int32_t stage=-1,std::int32_t item=-1) {
+        QuestEvent e;
+        e.unixMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (const auto* calendar=RE::Calendar::GetSingleton();calendar&&calendar->gameDaysPassed) e.gameDays=calendar->gameDaysPassed->value;
+        e.kind=kind;e.questId=questId;e.stage=stage;e.item=item;
+        if (const auto* quest=RE::TESForm::GetFormByID<RE::TESQuest>(questId)) e.editorId=Describe(const_cast<RE::TESQuest*>(quest)).editorId;
+        log.Add(std::move(e));
+    }
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESQuestStageEvent& event,RE::BSTEventSource<RE::TESQuestStageEvent>*) override {
+        try {Add("stage",event.questFormID,event.stageID,event.itemID);} catch (...) {}
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESQuestStartStopEvent& event,RE::BSTEventSource<RE::TESQuestStartStopEvent>*) override {
+        try {Add(event.failed?"start_failed":event.started?"started":"stopped",event.questFormID);} catch (...) {}
+        return RE::BSEventNotifyControl::kContinue;
+    }
+};
+// Process lifetime once started.
+QuestWatch* questWatch=nullptr;
+constexpr std::size_t kMaxAliasRefs=400;
+
+std::vector<RE::ObjectRefHandle> AliasHandles(RE::TESQuest& quest,std::uint32_t aliasId) {
+    std::vector<RE::ObjectRefHandle> handles;
+    {
+        RE::BSAutoReadLock lock(quest.aliasAccessLock);
+        for (std::uint32_t n=0;n<quest.aliases.size()&&n<quest.aliasedHandles.size();++n)
+            if (quest.aliases[n]&&quest.aliases[n]->aliasID==aliasId) for (const auto& handle:quest.aliasedHandles[n]) handles.push_back(handle);
+    }
+    if (handles.empty()) handles.push_back(quest.GetAliasedRef(aliasId));
+    return handles;
+}
+// An item that was picked up or put away: the person or container that has it, where the game puts its marker. Else the reference.
+RE::NiPointer<RE::TESObjectREFR> Holder(const RE::ObjectRefHandle& handle) {
+    RE::TESQuestTarget::REF_DATA data{};
+    data.reference=handle;
+    RE::ObjectRefHandle holder;
+    reinterpret_cast<RE::ObjectRefHandle*(*)(const RE::TESQuestTarget::REF_DATA*,RE::ObjectRefHandle*,bool)>(
+        ids::Quest::TargetGetReference.address())(&data,&holder,true);
+    return holder.get();
+}
+std::vector<QuestTargetInfo> Targets(RE::TESQuest& quest,const RE::BGSQuestObjective& objective) {
+    std::vector<QuestTargetInfo> targets;
+    for (std::uint32_t n=0;objective.targets&&n<objective.numTargets;++n) {
+        const auto* target=objective.targets[n];
+        if (!target) continue;
+        std::string alias;
+        for (const auto* a:quest.aliases) if (a&&a->aliasID==target->targetAlias) alias=a->aliasName.c_str();
+        bool filled=false;
+        for (const auto& handle:AliasHandles(quest,target->targetAlias)) {
+            const auto ref=handle.get();
+            if (!ref) continue;
+            filled=true;
+            if (targets.size()>=kMaxAliasRefs) return targets;
+            QuestTargetInfo t;t.alias=alias;t.ref=DescribeRef(Holder(handle).get());
+            RE::ConditionCheckParams check;
+            check.actionRef=ref.get();check.scopeQuest=&quest;
+            t.conditionsPass=!target->conditions.head||target->conditions.IsTrue(check);
+            for (const auto* member:target->target) {
+                if (!member||member->reference.get()!=ref) continue;
+                // The compass draws nothing for a path without spaces and doors: the engine empties it when it finds no way.
+                const auto& path=member->teleportPath;
+                if (path.worldMapOnly||(path.doors.empty()&&path.spaces.empty())) continue;
+                t.marker=path.doors.empty()?t.ref:DescribeRef(path.doors[0].door);
+            }
+            targets.push_back(std::move(t));
+        }
+        if (!filled) {QuestTargetInfo t;t.alias=alias;targets.push_back(std::move(t));}
+    }
+    return targets;
+}
+}
+void NativeWorldServices::StartQuestLog() {
+    if (questWatch) return;
+    auto* stages=RE::TESQuestStageEvent::GetEventSource();
+    auto* starts=RE::TESQuestStartStopEvent::GetEventSource();
+    if (!stages||!starts) {REX::WARN("FusionMCP quest log unavailable: no quest event sources");return;}
+    questWatch=new QuestWatch;
+    stages->RegisterSink(questWatch);starts->RegisterSink(questWatch);
+}
+void NativeWorldServices::MarkGameLoaded() {if (questWatch) questWatch->Add("game_loaded",0);}
+const QuestLog* NativeWorldServices::Quests() {return questWatch?&questWatch->log:nullptr;}
+
+std::optional<QuestInfo> NativeWorldServices::Quest(std::uint32_t formId,bool aliases) {
+    auto* quest=RE::TESForm::GetFormByID<RE::TESQuest>(formId);
+    if (!quest) return std::nullopt;
+    QuestInfo info;
+    info.form=Describe(quest);
+    info.tracked=quest->GetActive();
+    info.running=reinterpret_cast<bool(*)(const RE::TESQuest*)>(ids::Quest::IsRunning.address())(quest);
+    // The engine's IsStarting and IsStopping: enabled or not, with the first or last stage still running (163 0x144AB20, 0x144AB50).
+    const bool enabled=(quest->data.flags&static_cast<std::uint16_t>(RE::QuestFlag::kEnabled))!=0;
+    const bool stageWait=(quest->data.flags&static_cast<std::uint16_t>(RE::QuestFlag::kStageWait))!=0;
+    info.starting=enabled&&(stageWait||quest->promoteTask);info.stopping=!enabled&&stageWait;
+    info.currentStage=quest->currentStage;
+    for (const auto* stage:quest->stages) {
+        if (!stage) continue;
+        const auto& data=*reinterpret_cast<const RE::QUEST_STAGE_DATA*>(reinterpret_cast<const std::byte*>(stage)+ids::Quest::StageData);
+        (data.flags.any(RE::QUEST_STAGE_DATA::Flags::kDone)?info.stagesDone:info.stagesNotDone).push_back(data.index);
+    }
+    std::ranges::sort(info.stagesDone);std::ranges::sort(info.stagesNotDone);
+    for (const auto* o:quest->objectives) if (o) info.objectives.push_back({o->index,o->state,Printable(o->displayText.c_str()?o->displayText.c_str():""),Targets(*quest,*o)});
+    if (!aliases) return info;
+    std::size_t total=0;
+    for (std::uint32_t n=0;n<quest->aliases.size();++n) {
+        const auto* alias=quest->aliases[n];
+        if (!alias) continue;
+        QuestAliasInfo a;
+        a.id=alias->aliasID;a.name=alias->aliasName.c_str();a.type=alias->QType().c_str();
+        a.optional=alias->flags.any(RE::BGSBaseAlias::FLAGS::kOptional);
+        std::vector<RE::ObjectRefHandle> handles;
+        if (a.type=="Loc") {
+            RE::BSAutoReadLock lock(quest->aliasAccessLock);
+            if (const auto it=quest->aliasedLocMap.find(alias->aliasID);it!=quest->aliasedLocMap.end()) a.location=Describe(it->second);
+        } else if (!alias->flags.any(RE::BGSBaseAlias::FLAGS::kDataAlias)) {
+            handles=AliasHandles(*quest,alias->aliasID);
+        }
+        for (const auto& handle:handles) {
+            const auto ref=handle.get();
+            if (!ref) continue;
+            a.filled=true;
+            if (++total>kMaxAliasRefs) {info.aliasesTruncated=true;break;}
+            a.refs.push_back(DescribeRef(ref.get()));
+            auto* actor=ref->As<RE::Actor>();
+            a.dead.push_back(actor&&actor->IsDead(false));
+        }
+        if (a.location.found) a.filled=true;
+        info.aliases.push_back(std::move(a));
+    }
+    return info;
+}
+DialogueInfo NativeWorldServices::Dialogue() {
+    DialogueInfo info;
+    const auto* topics=RE::MenuTopicManager::GetSingleton();
+    if (!topics) return info;
+    info.open=topics->menuOpen;
+    info.awaitingChoice=topics->menuOpen&&topics->allowInput;
+    if (const auto speaker=topics->speaker.get()) if (const auto* name=speaker->GetDisplayFullName()) info.speaker=Printable(name);
+    return info;
+}
+namespace {
+constexpr float kDoorAhead=150;
+bool Locked(RE::TESObjectREFR& door) {
+    const auto* lock=door.GetLock();
+    return lock&&(lock->flags&static_cast<std::uint8_t>(RE::REFR_LOCK::Flags::kLocked))!=0;
+}
+struct CurrentPath {std::vector<Vec3> points;bool incomplete=false;};
+CurrentPath PlayerPath(RE::ActorMover& mover) {
+    // Kept between calls: the engine lets go of the old path itself when it fills in the next one, so ours is never the last
+    // reference and the path is freed by its own allocator.
+    static RE::BSPathingSolution* path=nullptr;
+    CurrentPath result;
+    if (!reinterpret_cast<bool(*)(RE::ActorMover*,RE::BSPathingSolution**)>(ids::Travel::CurrentPath.address())(&mover,&path)||!path) return result;
+    result.incomplete=path->incompletePath;
+    for (const auto& node:path->currentPathingNodes) result.points.push_back({node.location.location.x,node.location.location.y,node.location.location.z});
+    return result;
+}
+// The engine's own path stops at a locked door unless the player carries its key: then it would unlock it on the way.
+RE::TESObjectREFR* KeyedDoorOnPath(RE::PlayerCharacter& player,const std::vector<Vec3>& path) {
+    auto* tes=RE::TES::GetSingleton();
+    RE::TESObjectREFR* found=nullptr;
+    if (!tes) return found;
+    tes->ForEachReferenceInRange(&player,kDoorAhead,[&](RE::TESObjectREFR* ref) {
+        const auto* base=ref?ref->GetObjectReference():nullptr;
+        if (!base||base->GetFormType()!=RE::ENUM_FORM_ID::kDOOR||!Locked(*ref)) return RE::BSContainer::ForEachResult::kContinue;
+        const auto* key=ref->GetLock()->key;
+        const auto& bound=base->boundData;
+        const auto at=Position(*ref);
+        if (!key||!player.GetInventoryObjectCount(reinterpret_cast<const RE::TESBoundObject*>(key))||
+            !PathCrossesDoor(path,{at.x,at.y,at.z},ref->data.angle.z,bound.boundMin.x,bound.boundMax.x))
+            return RE::BSContainer::ForEachResult::kContinue;
+        found=ref;
+        return RE::BSContainer::ForEachResult::kStop;
+    });
+    return found;
+}
+std::string InputMenu() {
+    auto* ui=RE::UI::GetSingleton();
+    if (!ui) return {};
+    for (const auto& menu:ui->menuStack) {
+        if (!menu||menu->menuFlags.any(RE::UI_MENU_FLAGS::kAlwaysOpen)) continue;
+        const std::string name=Printable(menu->menuName.c_str());
+        if (name=="LoadingMenu"||name=="CursorMenu"||name=="FaderMenu"||name=="HUDMenu") continue;
+        if (menu->menuFlags.any(RE::UI_MENU_FLAGS::kPausesGame,RE::UI_MENU_FLAGS::kModal,RE::UI_MENU_FLAGS::kUsesCursor,
+            RE::UI_MENU_FLAGS::kUsesMenuContext)) return name;
+    }
+    return {};
+}
+// Actors that fail a path several times in a row are warped along it, the player too.
+void AllowPathWarp(bool allowed) {
+    static std::optional<bool> before;
+    auto* setting=RE::GetINISetting("bWarpOnConsecutiveFailures:Pathfinding");
+    if (!setting) return;
+    if (!allowed) {if (!before) before=setting->GetBinary();setting->SetBinary(false);}
+    else if (before) {setting->SetBinary(*before);before.reset();}
+}
+bool driving=false;          // DrivePlayer holds the player
+bool scriptDrives=false;     // A script asked for the player since then
+void(*setAIDriven)(RE::PlayerCharacter*,bool)=nullptr;
+// The engine keeps one flag for all who drive the player, so only the call itself shows that a script wants it too. Main thread:
+// Papyrus runs a native there unless it is marked for tasklets.
+void ScriptSetsAIDriven(RE::PlayerCharacter* player,bool on) {
+    if (driving) {
+        // Before the script gives its own path.
+        if (on&&player&&!scriptDrives&&player->GetCurrentActorMover()) player->ClearPath();
+        scriptDrives=on;
+    }
+    setAIDriven(player,on);
+}
+constexpr std::uint32_t kWalkBit=0x40,kRunBit=0x80,kFastWalkBits=0x3000;
+}
+void NativeWorldServices::WatchScriptedDriving() {
+    if (slot_<0||setAIDriven) return;
+    const auto jump=ids::Travel::ScriptAIDriven.address()+ids::Travel::ScriptAIDrivenJump;
+    const auto target=RE::ID::PlayerCharacter::SetAIControlledPackage.address();
+    std::int32_t offset=0;
+    std::memcpy(&offset,reinterpret_cast<const void*>(jump+1),sizeof(offset));
+    if (*reinterpret_cast<const std::uint8_t*>(jump)!=0xE9||jump+5+static_cast<std::intptr_t>(offset)!=target) {
+        REX::WARN("FusionMCP travel cannot see scripts that drive the player: Game.SetPlayerAIDriven differs");
+        return;
+    }
+    setAIDriven=reinterpret_cast<decltype(setAIDriven)>(target);
+    REL::GetTrampoline().write_jmp<5>(jump,&ScriptSetsAIDriven);
+}
+TravelStatus NativeWorldServices::Travel() {
+    TravelStatus s;
+    auto* player=RE::PlayerCharacter::GetSingleton();
+    if (!player||!player->currentProcess) return s;
+    s.sampled=true;
+    s.dead=player->IsDead(false);s.inCombat=player->IsInCombat();
+    s.menu=InputMenu();
+    s.driven=driving&&!scriptDrives&&player->aiControlledPackage;
+    if (player->DoGetSitSleepState()!=RE::SIT_SLEEP_STATE::kNormal) s.occupied="The player uses furniture";
+    else if (scriptDrives||(!driving&&player->aiControlledPackage)||player->aiControlledToPos||player->aiControlledFromPos) s.occupied="The game itself moves the player";
+    else if (std::string error;const auto input=InputEnable(error)) {
+        if (!(input->userEvents&static_cast<std::uint32_t>(RE::UserEvents::USER_EVENT_FLAG::kMovement))) s.occupied="The game has switched the movement controls off";
+    }
+    auto* mover=player->GetCurrentActorMover();
+    if (!mover||!s.driven) return s;
+    s.pathing=mover->IsPathing();
+    s.complete=player->IsPathingComplete();
+    s.failed=reinterpret_cast<bool(*)(RE::ActorMover*)>(ids::Travel::DidPathingFail.address())(mover);
+    RE::ObjectRefHandle door;
+    RE::BSPathingLocation beyond{};
+    if (reinterpret_cast<bool(*)(RE::ActorMover*,RE::ObjectRefHandle&,RE::BSPathingLocation&)>(ids::Travel::NextTeleportDoor.address())(mover,door,beyond))
+        s.nextDoor=DescribeRef(door.get().get());
+    const auto path=PlayerPath(*mover);
+    s.incomplete=path.incomplete;
+    s.lockedDoor=DescribeRef(KeyedDoorOnPath(*player,path.points));
+    return s;
+}
+bool NativeWorldServices::DrivePlayer(const TravelGoal& goal,std::string& error) {
+    auto* player=RE::PlayerCharacter::GetSingleton();
+    auto* mover=player?player->GetCurrentActorMover():nullptr;
+    auto* target=goal.ref?Reference(goal.ref):nullptr;
+    if (!mover) {error="The player cannot path here";return false;}
+    if (goal.ref&&!target) {error="The destination is not loaded";return false;}
+    if (!driving||!player->aiControlledPackage) player->SetAIControlledPackage(true);
+    driving=true;
+    AllowPathWarp(false);
+    // A path request takes its speed from the actor's move mode at this moment.
+    const auto mode=player->moveMode;
+    player->moveMode=(mode&~(kWalkBit|kRunBit|kFastWalkBits))|(goal.run?kRunBit:kWalkBit);
+    if (target) mover->SetGoal(target,-1.0f);
+    else {
+        auto* cell=player->GetParentCell();
+        RE::NiPoint3 position{goal.position.x,goal.position.y,goal.position.z};
+        mover->SetGoal(position,cell&&!cell->IsExterior()?cell:nullptr,player->GetWorldSpace(),-1.0f);
+    }
+    player->moveMode=mode;
+    return true;
+}
+void NativeWorldServices::ReleasePlayer() {
+    if (!std::exchange(driving,false)) return;
+    AllowPathWarp(true);
+    auto* player=RE::PlayerCharacter::GetSingleton();
+    // Our release would take the player from the script.
+    if (std::exchange(scriptDrives,false)||!player) return;
+    if (player->GetCurrentActorMover()) player->ClearPath();
+    player->SetAIControlledPackage(false);
+}
+bool NativeWorldServices::InSight(std::uint32_t formId) {
+    auto* player=RE::PlayerCharacter::GetSingleton();
+    auto* ref=Reference(formId);
+    constexpr float kAllRound=2*std::numbers::pi_v<float>;
+    return player&&ref&&reinterpret_cast<bool(*)(RE::Actor*,RE::TESObjectREFR*,float)>(ids::Travel::LineOfSight.address())(player,ref,kAllRound);
+}
+bool NativeWorldServices::UseDoor(std::uint32_t door,std::string& error) {
+    auto* player=RE::PlayerCharacter::GetSingleton();
+    auto* ref=Reference(door);
+    if (!player||!ref) {error="The door is not loaded";return false;}
+    if (Locked(*ref)) {error="locked";return false;}
+    // While the AI drives the player the engine ignores an activation by the player.
+    ReleasePlayer();
+    if (!ref->ActivateRef(player,nullptr,1,false,false,false)) {error="The door refused the activation";return false;}
+    return true;
+}
 bool NativeWorldServices::ReloadSettings() {
     fusionframework::config::Reload();
     return true;
@@ -710,15 +1017,18 @@ std::optional<PipboyStatus> NativeWorldServices::Pipboy(std::string& error) {
     if (p->itemAnimOnClose) s.itemAnimOnClose=Describe(p->itemAnimOnClose);
     return s;
 }
-// Layer flags are read under the manager's own layer lock, as EnableUserEvent writes them.
+// Layer flags are read under the manager's own layer lock, as EnableUserEvent writes them. Never waits for it: the load watch
+// calls this from a frame job, and the main thread waits for that job.
 std::optional<InputEnableState> NativeWorldServices::InputEnable(std::string& error) {
     if (slot_<0) {error="Input layers are not verified on this runtime";return std::nullopt;}
     auto* m=RE::BSInputEnableManager::GetSingleton();
     if (!m) {error="BSInputEnableManager does not exist yet";return std::nullopt;}
     constexpr std::uint32_t kAllEnabled=0xFFFFFFFF;
+    auto* raw=reinterpret_cast<std::byte*>(m);
+    const std::unique_lock lock{*reinterpret_cast<RE::BSSpinLock*>(raw+ids::InputLayers::LayerLock),std::try_to_lock};
+    if (!lock) {error="The input layers are being changed; try again";return std::nullopt;}
     InputEnableState s;
-    s.userEvents=m->cachedInputUserEventsFlags.underlying();s.otherEvents=m->cachedOtherInputEventsFlags.underlying();
-    const RE::BSAutoLock lock{m->layerLock};
+    s.userEvents=Field<std::uint32_t>(raw,ids::InputLayers::CachedUserEvents);s.otherEvents=Field<std::uint32_t>(raw,ids::InputLayers::CachedOtherEvents);
     for (std::uint32_t n=0;n<m->layers.size();++n) {
         const auto user=m->layers[n].inputUserEvents.underlying(),other=m->layers[n].otherInputEvents.underlying();
         if (user==kAllEnabled&&other==kAllEnabled) continue;
@@ -1107,6 +1417,7 @@ void NativeWorldServices::SetAutoVanityAllowed(bool allowed) {
     if (auto* camera=RE::PlayerCamera::GetSingleton()) camera->allowAutoVanityMode=allowed;
 }
 bool NativeWorldServices::RequestQuit(std::string& error) {
+    ReleasePlayer();
     auto* main=RE::Main::GetSingleton();
     if (!main) {error="Main is unavailable";return false;}
     // What Main::RequestQuitGame and the QuitGame console command set: the main loop exits cleanly.

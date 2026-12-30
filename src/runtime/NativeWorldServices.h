@@ -39,6 +39,18 @@ public:
     GlobalInfo ReadGlobal(std::uint32_t formId) override;
     bool WriteGlobal(std::uint32_t formId,float value,std::string& error) override;
     bool ReloadSettings() override;
+    std::optional<QuestInfo> Quest(std::uint32_t formId,bool aliases) override;
+    const QuestLog* Quests() override;
+    DialogueInfo Dialogue() override;
+    TravelStatus Travel() override;
+    bool DrivePlayer(const TravelGoal& goal,std::string& error) override;
+    void ReleasePlayer() override;
+    bool InSight(std::uint32_t ref) override;
+    bool UseDoor(std::uint32_t door,std::string& error) override;
+    // Main thread, once the game data is loaded.
+    void StartQuestLog();
+    void WatchScriptedDriving();
+    void MarkGameLoaded();
     std::uint32_t GameHourGlobal() override;
     CameraSnapshot SampleCamera() override;
     bool SetFreeCameraPose(const CameraPose& pose,std::string& error) override;

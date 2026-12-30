@@ -119,6 +119,36 @@ namespace UI {
     // UI::menuSystemVisible, the flag ToggleMenus flips; disassembly per runtime.
     inline constexpr FieldOffset MenuSystemVisible{ 0x248, 0x248, 0x258 };
 }
+namespace InputLayers {
+    // BSInputEnableManager. CommonLib's cacheLock to layerLock sit 4 bytes too low, so locking its layerLock writes into the engine
+    // lock's owner word. NotifyLayerChanged (163 0x1B232E0, 240 0x166B810): layer lock +0x128, cached flags +0x118 / +0x11C.
+    inline constexpr std::size_t CachedUserEvents=0x118, CachedOtherEvents=0x11C, LayerLock=0x128;
+}
+namespace Quest {
+    // TESQuest::IsRunning; AL rows (163 0x12B0F0, 984 0x29F330, 240 0x2F3880).
+    inline constexpr REL::VariantID IsRunning{ 217396, 2192471 };
+    // TESQuestStage: its QUEST_STAGE_DATA after the stage items.
+    inline constexpr std::size_t StageData=0x18;
+    // TESQuestTarget::REF_DATA::GetReference(ObjectRefHandle* out, bool): the target, or the container or person that holds it;
+    // AL rows (163 0x5FAF50, 240 0x6841B0).
+    inline constexpr REL::VariantID TargetGetReference{ 1237673, 2208083 };
+}
+namespace Travel {
+    // ActorMover::DidPathingFail; AL rows (163 0xF20970, 984 0xD3C430, 221 0xDC20E0, 240 0xDC2470).
+    inline constexpr REL::VariantID DidPathingFail{ 603697, 2234307 };
+    // ActorMover::GetNextTeleportDoorOnLoadedPath(ObjectRefHandle&, BSPathingLocation&); AL rows (163 0xF214A0, 984 0xD3CF40,
+    // 221 0xDC2BF0, 240 0xDC2F80).
+    inline constexpr REL::VariantID NextTeleportDoor{ 26899, 2234320 };
+    // ActorMover::GetCurrentSolution(BSTSmartPointer<BSPathingSolution>*); AL rows (163 0xF21240, 984 0xD3CD20, 221 0xDC29D0,
+    // 240 0xDC2D60).
+    inline constexpr REL::VariantID CurrentPath{ 759805, 2234318 };
+    // Actor::CalculateLOS(TESObjectREFR*, float fov); AL rows (163 0xDAAAD0, 984 0xC115C0, 240 0xC97590).
+    inline constexpr REL::VariantID LineOfSight{ 263582, 2230197 };
+    // Papyrus Game.SetPlayerAIDriven, only a tail jump to PlayerCharacter::SetAIControlledPackage (163 0x13C59B0, 984 0x10A40E0,
+    // 221 0x1129CC0, 240 0x112A010); the jump sits at the same offset in all four.
+    inline constexpr REL::VariantID ScriptAIDriven{ 945741, 2252569 };
+    inline constexpr std::size_t ScriptAIDrivenJump=0xB;
+}
 namespace Camera {
     // PlayerCamera::Force1stPerson / Force3rdPerson; redb AL.
     inline constexpr REL::VariantID Force1stPerson{ 110083, 2248340 };

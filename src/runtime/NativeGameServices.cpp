@@ -33,7 +33,7 @@ std::vector<FileEntry> List(const std::filesystem::path& directory,const auto& a
         const auto bytes=it->file_size(error);
         const auto modified=it->last_write_time(error).time_since_epoch().count();
         if (error) {error.clear();continue;}
-        files.push_back({name,it->path().string(),bytes,modified});
+        files.push_back({name,it->path(),bytes,modified});
         if (files.size()>=4096) break;
     }
     return files;

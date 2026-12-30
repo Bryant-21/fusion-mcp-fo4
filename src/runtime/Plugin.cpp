@@ -26,6 +26,7 @@
 namespace {
 using namespace fusionmcp;
 std::atomic_bool shutdownRequested{false};
+bool transportEnabled=false; // Main thread: set at kPostPostLoad.
 ProviderRegistry& Core() {static auto* const core=new ProviderRegistry;return *core;}
 // Process lifetime; set once in F4SEPlugin_Load before any message or wake.
 runtime::NativeGameServices* nativeServices=nullptr;
@@ -43,6 +44,7 @@ void RegisterBuiltins(const REL::Version& version,bool editor) {
     nativeServices=services.get();
     builtins=new BuiltinCommands(services);
     if (!builtins->RegisterWith(Core())||!Batches().RegisterWith(Core())) REX::WARN("FusionMCP built-in commands unavailable");
+    builtins->SetLastRequest([] {return Watchdog().LastRequest();});
     builtins->SetF4fs([](const std::string& tool,const Json& args) {return CallF4fs(&ResolveLoadedF4fs,tool,args);});
     if (!Core().RegisterControl(Watchdog().Tool([](const std::string& line) {REX::INFO("{}",line);})))
         REX::WARN("FusionMCP idle watchdog tool unavailable");
@@ -141,6 +143,7 @@ void Message(F4SE::MessagingInterface::Message* message) noexcept {
             if (shutdownRequested.load(std::memory_order_acquire)) break;
             auto config=ReadConfig();Core().SetMutationsAllowed(config.enabled&&config.allowMutations);
             if (!config.enabled) {REX::INFO("FusionMCP transport disabled");break;}
+            transportEnabled=true;
             if (const auto minutes=IdleQuitMinutes()) {
                 Watchdog().Configure(minutes);
                 REX::INFO("FusionMCP idle watchdog armed from the INI: quit after {} min without an MCP request",minutes);
@@ -166,17 +169,23 @@ void Message(F4SE::MessagingInterface::Message* message) noexcept {
             const auto epoch=Core().AdvanceEpoch();Core().SetOwnerAvailable(Owner::Game,available);
             Game().SetLifecycle(epoch,available);
             if (nativeServices) {nativeServices->ResolveSaveDirectory();REX::INFO("FusionMCP save directory: {}",nativeServices->SaveDirectory());}
+            if (auto* world=nativeServices?nativeServices->NativeWorld():nullptr;world&&transportEnabled) {world->StartQuestLog();world->WatchScriptedDriving();}
             // [LoadWatch] Enabled (default true): passive equip / subgraph / Pip-Boy close log, no transport needed.
             if (auto* world=nativeServices?nativeServices->NativeWorld():nullptr;world&&runtime::LoadConfig().GetBool("LoadWatch","Enabled",true))
                 runtime::StartLoadWatch(*world);
             break;
         }
+        // The save would keep the player AI driven; travel drives again on its next poll.
+        case F4SE::MessagingInterface::kPreSaveGame:
+            if (nativeServices&&nativeServices->World()) nativeServices->World()->ReleasePlayer();
+            break;
         case F4SE::MessagingInterface::kPreLoadGame: {
             const auto epoch=Core().AdvanceEpoch();Game().SetLifecycle(epoch,false);
             // F4SE supplies the save file path; the transaction binds only its own target.
             const auto* text=static_cast<const char*>(message->data);
             const std::string path=text?std::string(text,strnlen(text,message->dataLen?std::min<std::size_t>(message->dataLen,4096):4096)):std::string();
             REX::INFO("FusionMCP PreLoadGame dataLen={} path={}",message->dataLen,path);
+            if (nativeServices&&nativeServices->World()) nativeServices->World()->ReleasePlayer();
             if (builtins) builtins->Saves().OnPreLoad(path);
             break;
         }
@@ -188,6 +197,7 @@ void Message(F4SE::MessagingInterface::Message* message) noexcept {
             REX::INFO("FusionMCP PostLoadGame dataLen={} data={} success={}",message->dataLen,reinterpret_cast<std::uintptr_t>(message->data),success);
             if (builtins) builtins->Saves().OnPostLoad(success,epoch);
             runtime::LoadWatchGameLoaded();
+            if (auto* world=success&&nativeServices?nativeServices->NativeWorld():nullptr) world->MarkGameLoaded();
             Wake();break;
         }
         case F4SE::MessagingInterface::kNewGame: {
@@ -226,7 +236,7 @@ F4SE_PLUGIN_QUERY(const F4SE::QueryInterface* f4se,F4SE::PluginInfo* info) {
 }
 F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* f4se) {
     try {
-        // Trampoline: three 5-byte console call patches (runtime/ConsoleHooks.cpp).
+        // Trampoline: three 5-byte console call patches (runtime/ConsoleHooks.cpp) and one jump (WatchScriptedDriving).
         F4SE::Init(f4se,{.log=false,.trampoline=true,.trampolineSize=64,.hook=false});
         fusionframework::log::Init("FusionMCP");
         // Nothing else is registered when FusionFramework.dll is missing or too old.

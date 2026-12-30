@@ -3,6 +3,7 @@
 // Every method runs on the Game owner. Implementations copy engine state into
 // these DTOs and never hand out engine pointers.
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -39,10 +40,15 @@ struct ReadinessSample {
 };
 struct FileEntry {
     std::string name;            // File name without directory.
-    std::string path;            // Absolute path, host-owned directory only.
+    std::filesystem::path path;  // Absolute path, host-owned directory only.
     std::uint64_t bytes=0;
     std::int64_t modified=0;     // Implementation-defined monotonic file time.
 };
+// For replies: path::string() throws on a name the system code page cannot hold.
+inline std::string PathText(const std::filesystem::path& path) {
+    const auto text=path.u8string();
+    return {text.begin(),text.end()};
+}
 class GameServices {
 public:
     virtual ~GameServices()=default;

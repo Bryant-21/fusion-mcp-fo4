@@ -2,6 +2,8 @@
 // Project-owned GPL-3.0 code. Engine-free seam for world inspection and control.
 // Every method runs on the Game owner unless noted; implementations copy engine
 // state into these DTOs and never hand out engine pointers.
+#include "core/QuestLog.h"
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -24,6 +26,7 @@ struct RefInfo {
     Vec3 position,angle;         // Angle in degrees.
     bool enabled=false,deleted=false,has3D=false,isActor=false;
     float distanceToPlayer=-1;
+    std::uint32_t space=0;       // Worldspace or interior cell; distances mean something only inside one space.
 };
 struct ItemStack {
     FormInfo item;
@@ -165,6 +168,61 @@ struct GraphSwaps {
     std::string graph;           // Root behaviour node name
     std::vector<GraphSwapSlot> slots;
 };
+struct QuestTargetInfo {
+    std::string alias;           // The quest alias the target points at
+    RefInfo ref;                 // For an item in a container or on a person: that holder. Not found: nothing fills the alias
+    bool conditionsPass=false;
+    RefInfo marker;              // Where the game's marker sits: the first load door on the way, or ref. Not found: the game has no way to it
+};
+struct QuestObjectiveInfo {std::uint32_t index=0;std::int32_t state=0;std::string text;std::vector<QuestTargetInfo> targets;}; // state: QUEST_OBJECTIVE_STATE
+struct QuestAliasInfo {
+    std::uint32_t id=0;
+    std::string name,type;       // type: the engine's alias type, "Loc" for a location
+    bool optional=false,filled=false;
+    FormInfo location;
+    std::vector<RefInfo> refs;   // One, or every member of a reference collection
+    std::vector<bool> dead;      // Parallel to refs
+};
+struct QuestInfo {
+    FormInfo form;
+    bool tracked=false;          // Followed in the Pip-Boy: only then the game draws its markers
+    bool running=false,starting=false,stopping=false; // starting/stopping: its first or last stage still runs
+    std::uint16_t currentStage=0;
+    std::vector<std::uint32_t> stagesDone,stagesNotDone;
+    std::vector<QuestObjectiveInfo> objectives;
+    std::vector<QuestAliasInfo> aliases;
+    bool aliasesTruncated=false;
+};
+// The player walking by the engine's own path finding.
+struct TravelGoal {std::uint32_t ref=0;Vec3 position;bool run=true;}; // ref 0: position in the current space
+struct TravelStatus {
+    bool sampled=false;
+    bool driven=false;           // DrivePlayer still holds the player; a save or load takes it back
+    bool pathing=false,complete=false,failed=false;
+    bool incomplete=false;       // The path ends before the goal
+    bool dead=false,inCombat=false;
+    std::string occupied;        // Why the game itself has the player: furniture, a scene, a script
+    std::string menu;            // An open menu that takes the input
+    RefInfo nextDoor;            // The load door the engine's path goes through next
+    RefInfo lockedDoor;          // A locked door close by on the path that the player's key would open
+};
+// Whether a path of points leads through a door: a stretch crosses its plane between its sides. yaw: the door's heading.
+[[nodiscard]] inline bool PathCrossesDoor(const std::vector<Vec3>& path,const Vec3& door,float yaw,float left,float right) {
+    constexpr float kFloorHeight=128;
+    const float s=std::sin(yaw),c=std::cos(yaw);
+    for (std::size_t n=1;n<path.size();++n) {
+        const auto from=[&](const Vec3& p) {return Vec3{p.x-door.x,p.y-door.y,p.z-door.z};};
+        const Vec3 a=from(path[n-1]),b=from(path[n]);
+        const float before=a.x*s+a.y*c,after=b.x*s+b.y*c;
+        if ((before<0)==(after<0)) continue;
+        const float f=before/(before-after);
+        const Vec3 at{a.x+(b.x-a.x)*f,a.y+(b.y-a.y)*f,a.z+(b.z-a.z)*f};
+        const float side=at.x*c-at.y*s;
+        if (side>=left&&side<=right&&std::abs(at.z)<kFloorHeight) return true;
+    }
+    return false;
+}
+struct DialogueInfo {bool open=false,awaitingChoice=false;std::string speaker;};
 // Player controls, delivered as engine button events re-sent every frame while held.
 enum class Control {Forward,Back,StrafeLeft,StrafeRight,Jump,Sprint,Sneak,Activate,Reload,Fire,Aim,ReadyWeapon};
 // A raw key or pad button: idCode is the engine's button id (Windows virtual-key code on the keyboard,
@@ -221,6 +279,18 @@ public:
     // Swap slots of every behaviour graph of a reference (and the player's weapon graphs).
     virtual std::vector<GraphSwaps> GraphSwapData(std::uint32_t formId,std::string& error) {
         (void)formId;error="Graph swap data is unavailable";return {};}
+    // nullopt: not a quest.
+    virtual std::optional<QuestInfo> Quest(std::uint32_t formId,bool aliases) {(void)formId;(void)aliases;return std::nullopt;}
+    virtual TravelStatus Travel() {return {};}
+    virtual bool DrivePlayer(const TravelGoal& goal,std::string& error) {(void)goal;error="Travel is unavailable";return false;}
+    // Gives the player back; nothing to do when DrivePlayer does not hold it.
+    virtual void ReleasePlayer() {}
+    virtual bool InSight(std::uint32_t ref) {(void)ref;return false;}
+    // Uses a load door as the player's activate control does. Refuses a locked one.
+    virtual bool UseDoor(std::uint32_t door,std::string& error) {(void)door;error="Travel is unavailable";return false;}
+    // Null when nothing records quest events.
+    virtual const QuestLog* Quests() {return nullptr;}
+    virtual DialogueInfo Dialogue() {return {};}
     // TESGlobal values, read and written directly (no script compiler).
     virtual GlobalInfo ReadGlobal(std::uint32_t formId) {(void)formId;return {};}
     virtual bool WriteGlobal(std::uint32_t formId,float value,std::string& error) {(void)formId;(void)value;error="Globals are unavailable";return false;}

@@ -77,7 +77,7 @@ struct ComScope {
 };
 }
 
-ImagePreview EncodePreview(const std::string& path,std::uint32_t maxWidth,std::size_t maxBase64Bytes) {
+ImagePreview EncodePreview(const std::filesystem::path& path,std::uint32_t maxWidth,std::size_t maxBase64Bytes) {
     ImagePreview preview;
     ComScope com;
     if (!com.Usable()) {preview.error="COM unavailable";return preview;}
@@ -118,7 +118,7 @@ ImagePreview EncodePreview(const std::string& path,std::uint32_t maxWidth,std::s
     return preview;
 }
 
-ArtifactInfo InspectPng(const std::string& path) {
+ArtifactInfo InspectPng(const std::filesystem::path& path) {
     ArtifactInfo info;
     std::ifstream file(path,std::ios::binary);
     if (!file) {info.error="Artifact file cannot be opened";return info;}

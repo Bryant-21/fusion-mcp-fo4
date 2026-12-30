@@ -47,7 +47,7 @@ public:
 private:
     struct PathState;
     struct GpuJob;
-    enum class Kind {Path,Stats,Perf,LogWait,Place,RefSettle};
+    enum class Kind {Path,Stats,Burst,Perf,LogWait,Place,RefSettle};
     struct Operation {
         Kind kind=Kind::Path;
         RequestTime started;

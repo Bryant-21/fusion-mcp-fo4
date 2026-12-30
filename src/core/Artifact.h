@@ -1,6 +1,7 @@
 #pragma once
 // Project-owned GPL-3.0 code. Verifies a finished image file off engine owners.
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace fusionmcp {
@@ -14,7 +15,7 @@ struct ArtifactInfo {
 };
 // Reads the whole file: PNG signature/IHDR and a SHA-256 digest. Blocking I/O;
 // never call on the Game or Render owner.
-ArtifactInfo InspectPng(const std::string& path);
+ArtifactInfo InspectPng(const std::filesystem::path& path);
 
 struct ImagePreview {
     bool ok=false;
@@ -25,5 +26,5 @@ struct ImagePreview {
 };
 // Decodes an image file and re-encodes it as a JPEG no wider than maxWidth whose
 // base64 form fits maxBase64Bytes (lowering quality, then size). Blocking; off owners.
-ImagePreview EncodePreview(const std::string& path,std::uint32_t maxWidth,std::size_t maxBase64Bytes);
+ImagePreview EncodePreview(const std::filesystem::path& path,std::uint32_t maxWidth,std::size_t maxBase64Bytes);
 }

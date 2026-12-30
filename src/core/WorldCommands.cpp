@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 
 namespace fusionmcp {
 namespace {
@@ -38,10 +39,30 @@ constexpr const char* kKeySchema=R"({"type":"object","properties":{"key":{"oneOf
 "device":{"enum":["keyboard","gamepad"],"description":"Default keyboard"},
 "durationMs":{"type":"integer","minimum":1,"maximum":10000,"description":"Time held before the release, default 100"}},"required":["key"],"additionalProperties":false})";
 constexpr const char* kWaitSchema=R"({"type":"object","properties":{"condition":{"enum":["world_ready","menu_open","menu_closed",
-"messagebox_open","messagebox_closed","ref_3d","in_combat","not_in_combat","dead","near_player"]},
+"messagebox_open","messagebox_closed","ref_3d","in_combat","not_in_combat","dead","near_player","dialogue_choice",
+"quest_running","quest_stopped","quest_stage","objective_displayed","objective_completed"]},
+"quest":{"type":"string","minLength":1,"maxLength":128},"stage":{"type":"integer","minimum":0,"maximum":65535},
+"objective":{"type":"integer","minimum":0,"maximum":65535},
 "target":{"type":"string","minLength":1,"maxLength":128},"menu":{"type":"string","minLength":1,"maxLength":64},
 "radius":{"type":"number","minimum":1,"maximum":50000},"timeoutMs":{"type":"integer","minimum":1,"maximum":180000}},
 "required":["condition"],"additionalProperties":false})";
+constexpr const char* kQuestSchema=R"({"type":"object","properties":{"quest":{"type":"string","minLength":1,"maxLength":128,
+"description":"Quest by EditorID, 8 hex digits (runtime FormID) or ObjectID:Plugin.esm"},
+"aliases":{"type":"boolean","description":"Include aliases and what fills them, default true"}},"required":["quest"],"additionalProperties":false})";
+constexpr const char* kTravelSchema=R"({"type":"object","properties":{"target":{"type":"string","minLength":1,"maxLength":128,
+"description":"Reference to go to: 8 hex digits (runtime FormID), ObjectID:Plugin.esm or an EditorID"},
+"quest":{"type":"string","minLength":1,"maxLength":128,"description":"Go to a target of this quest's objective"},
+"objective":{"type":"integer","minimum":0,"maximum":65535,"description":"With quest; default the first displayed objective that has a target"},
+"position":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"],
+"additionalProperties":false,"description":"In the player's current worldspace or interior"},
+"radius":{"type":"number","minimum":50,"maximum":5000,"description":"Close enough to count as arrived, default 200 units; 70 are a metre"},
+"speed":{"enum":["run","walk"],"description":"Default run"},
+"timeoutMs":{"type":"integer","minimum":1000,"maximum":600000,"description":"A run covers about 300 units a second"}},
+"required":["timeoutMs"],"additionalProperties":false})";
+constexpr const char* kQuestLogSchema=R"({"type":"object","properties":{"since":{"type":"integer","minimum":0,
+"description":"Only events after this sequence number (a former next or logSeq), default 0"},
+"quest":{"type":"string","minLength":1,"maxLength":128,"description":"Only this quest, default all"},
+"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Default 200"}},"additionalProperties":false})";
 constexpr const char* kVariablesSchema=R"({"type":"object","properties":{"target":{"type":"string","minLength":1,"maxLength":128},
 "names":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":64}}},
 "required":["target","names"],"additionalProperties":false})";
@@ -86,6 +107,12 @@ bool LabelMatches(const std::string& button,const std::string& wanted) {
 std::string Hex(std::uint32_t value,int digits) {
     char buffer[16];std::snprintf(buffer,sizeof(buffer),"%0*X",digits,value);return buffer;
 }
+const char* ObjectiveState(std::int32_t state) {
+    static constexpr const char* names[]={"dormant","displayed","completed","completed_displayed","failed","failed_displayed"};
+    return state>=0&&state<6?names[state]:"unknown";
+}
+bool ObjectiveDisplayed(std::int32_t state) {return state==1;}
+bool ObjectiveCompleted(std::int32_t state) {return state==2||state==3;}
 std::string Hex64(std::uint64_t value) {
     char buffer[24];std::snprintf(buffer,sizeof(buffer),"%016llX",static_cast<unsigned long long>(value));return buffer;
 }
@@ -112,6 +139,43 @@ Json ToJson(const RefInfo& r) {
         {"deleted",r.deleted},{"has3D",r.has3D},{"isActor",r.isActor}};
     if (r.distanceToPlayer>=0) j["distanceToPlayer"]=Round(r.distanceToPlayer);
     return j;
+}
+// The target the player should go to: enabled before disabled, the current space before others, then the nearest.
+const QuestTargetInfo* BestTarget(const QuestObjectiveInfo& objective,std::uint32_t space) {
+    const QuestTargetInfo* best=nullptr;
+    const auto rank=[&](const QuestTargetInfo& t) {return std::tuple(!t.ref.enabled,t.ref.space!=space,t.ref.distanceToPlayer);};
+    for (const auto& t:objective.targets) if (t.ref.found&&!t.ref.deleted&&t.conditionsPass&&(!best||rank(t)<rank(*best))) best=&t;
+    return best;
+}
+// Why a displayed objective shows no marker; null when it has one to show.
+const char* MarkerProblem(const QuestObjectiveInfo& o) {
+    if (!ObjectiveDisplayed(o.state)) return nullptr;
+    if (o.targets.empty()) return "no_targets";
+    if (std::ranges::none_of(o.targets,[](const auto& t){return t.ref.found&&!t.ref.deleted;})) return "no_reference";
+    if (!BestTarget(o,0)) return "conditions_fail";
+    if (std::ranges::none_of(o.targets,[](const auto& t){return t.ref.found&&!t.ref.deleted&&t.conditionsPass&&t.marker.found;})) return "no_route";
+    return nullptr;
+}
+Json BriefRef(const RefInfo& r,std::uint32_t space) {
+    if (!r.found) return Json();
+    Json j={{"refId",Hex(r.formId,8)},{"name",Printable(r.name)},
+        {"base",Printable(r.base.editorId.empty()?Hex(r.base.localId,6)+":"+r.base.plugin:r.base.editorId)},
+        {"cell",Printable(r.cell)},{"worldspace",Printable(r.worldspace)},{"position",ToJson(r.position)},{"enabled",r.enabled},{"loaded",r.has3D}};
+    j["distanceToPlayer"]=r.space&&r.space==space&&r.distanceToPlayer>=0?Json(Round(r.distanceToPlayer)):Json();
+    return j;
+}
+std::string Place(const RefInfo& r) {return Printable(r.worldspace.empty()?r.cell:r.worldspace);}
+float Distance(const Vec3& a,const Vec3& b) {return std::hypot(a.x-b.x,a.y-b.y,a.z-b.z);}
+const char* TravelReason(const std::string& reason) {
+    static const std::map<std::string,const char*> texts{{"arrived","The player stands within radius of the destination."},
+        {"no_path","The engine's path finding found no way, or its path ended before the destination. It takes a locked door for no way."},
+        {"stuck","The player stopped getting forward."},{"locked_door","A locked door is in the way; travel opens none, not even with its key."},
+        {"door_failed","The load door did not take the player through."},{"combat","The player is in combat."},{"dead","The player is dead."},
+        {"menu","A menu took the input."},{"dialogue","A conversation started."},{"occupied","The game itself holds the player."},
+        {"objective_changed","The objective is no longer displayed or lost its target."},{"destination_lost","The destination no longer exists."},
+        {"timeout","timeoutMs ran out."},{"client_gone","No MCP request came for 60 s; poll fusionmcp.request.get while the player travels."},
+        {"cancelled","fusionmcp.player.travel_stop ended it."}};
+    return texts.at(reason);
 }
 const char* ControlName(Control c) {
     static constexpr const char* names[]={"forward","back","strafe_left","strafe_right","jump","sprint","sneak","activate","reload",
@@ -184,7 +248,28 @@ std::vector<WorldCommands::Spec> WorldCommands::Specs() {
             "held time. Async; cancel releases.",kKeySchema,mutating|async},
         {"wait.until","Async barrier: completes when the condition holds on two consecutive Game owner samples, or fails at timeoutMs "
             "(default 30 s). Conditions: world_ready, menu_open/menu_closed (menu), messagebox_open/closed, ref_3d, in_combat, "
-            "not_in_combat, dead (target), near_player (target, radius).",kWaitSchema,async},
+            "not_in_combat, dead (target), near_player (target, radius), dialogue_choice (the game takes an answer from the player), "
+            "quest_running/quest_stopped (quest), quest_stage (quest, stage: that stage is done), objective_displayed/objective_completed "
+            "(quest, objective).",kWaitSchema,async},
+        {"player.travel","Walk or run the player to a reference (target), a quest objective (quest, objective) or a position by the engine's "
+            "own path finding, through load doors on the way. Never teleports, opens no locked door, keeps collision. Async: give timeoutMs, poll "
+            "fusionmcp.request.get. The result always says arrived and reason (arrived, no_path, stuck, locked_door, door_failed, combat, dead, menu, "
+            "dialogue, occupied, objective_changed, destination_lost, timeout, client_gone, cancelled), where the player is, distanceLeft and the doors "
+            "used. The player has the controls back whenever it ends. The game takes no save while the player travels: stop first.",kTravelSchema,mutating|async},
+        {"player.travel_stop","Stop the travel under way; its own request then completes with reason cancelled, the place and the distance left. "
+            "fusionmcp.request.cancel stops it too, without that report.",kEmpty,mutating},
+        {"quest.state","Read-only: one quest: running, tracked (the game draws markers only then), current stage, done and not done stages, objectives with "
+            "their state and targets, and every "
+            "alias with what fills it (reference: enabled, dead, 3D, cell, distance; or location). "
+            "A target gives its reference, position, whether its conditions pass and marker: the reference the game's own marker sits on, a load door "
+            "when the target is behind one (null: no way known). markerProblem on a displayed objective means that no marker can show: no_targets, "
+            "no_reference (nothing fills the alias), conditions_fail or no_route (the game has found no way there). "
+            "An item in a container or on a person counts as its holder. distanceToPlayer is null in another space. logSeq marks this moment for quest.log.",
+            kQuestSchema,0},
+        {"quest.log","Read-only: quests started and stopped and stages reached since the game started, oldest first, with the time of each, whatever "
+            "caused them. Read with since = a former next or quest.state's logSeq to see what one action changed. The engine reports a stage once "
+            "per log entry (item) whose conditions pass, so a stage without one is missing here: quest.state's stagesDone is the proof. "
+            "lost: events after since are gone, or since is from an earlier run of the game.",kQuestLogSchema,0},
         {"anim.variables","Read animation graph variables (float, int or bool) on a reference.",kVariablesSchema,0},
         {"node.transform","Read-only: one scene graph node of a reference's 1P or 3P 3D by name: local and world transform "
             "(translate, 3x3 rotate as stored, scale), parent, flags, appCulled / ancestorCulled and world bound.",kNodeTransformSchema,0},
@@ -219,6 +304,14 @@ std::optional<std::uint32_t> WorldCommands::Target(const Json& args,const char* 
     const auto form=world_.ResolveForm(spec);
     if (!form.found) {error=Error("form_not_found","No loaded form matches "+Printable(spec));return std::nullopt;}
     return form.formId;
+}
+
+std::optional<QuestInfo> WorldCommands::Quest(const Json& args,bool aliases,Json& error) {
+    const auto id=Target(args,"quest",nullptr,error);
+    if (!id) return std::nullopt;
+    auto quest=world_.Quest(*id,aliases);
+    if (!quest) error=Error("not_a_quest","The form is not a quest");
+    return quest;
 }
 
 std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command,const FUSIONMCP_InvocationV1& i,const Json& args,FUSIONMCP_WriteFn writer,void* sink) {
@@ -382,6 +475,44 @@ std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command
         operations_[id]=std::move(o);
         return Pending(writer,sink,id);
     }
+    if (command=="player.travel") {
+        if (args.contains("target")+args.contains("quest")+args.contains("position")!=1||(args.contains("objective")&&!args.contains("quest")))
+            return Write(writer,sink,Error("invalid_arguments","Give one of target, quest (with an optional objective) or position"));
+        if (Travelling()) return Write(writer,sink,Error("busy","The player already travels; fusionmcp.player.travel_stop ends it"));
+        Operation o;o.kind=Kind::Travel;o.started=now_();o.deadline=o.started+std::chrono::milliseconds(args["timeoutMs"].get<std::int64_t>());
+        o.radius=args.value("radius",kArriveRadius);o.travel.run=args.value("speed",std::string("run"))=="run";
+        const auto player=world_.InspectRef(kPlayerRef);
+        o.travel.space=player.space;o.travel.progressAt=player.position;o.travel.progressTime=o.started;
+        if (args.contains("position")) {
+            const auto& p=args["position"];
+            o.travel.toPosition=true;o.travel.position={p["x"].get<float>(),p["y"].get<float>(),p["z"].get<float>()};
+        } else if (args.contains("target")) {
+            const auto ref=reference("target",nullptr);
+            if (!ref) return Write(writer,sink,error);
+            if (ref->formId==kPlayerRef) return Write(writer,sink,Error("invalid_arguments","The player is no destination"));
+            o.target=ref->formId;
+        } else {
+            const auto quest=Quest(args,false,error);
+            if (!quest) return Write(writer,sink,error);
+            for (const auto& objective:quest->objectives) {
+                if (args.contains("objective")?objective.index!=args["objective"].get<std::uint32_t>():!ObjectiveDisplayed(objective.state)) continue;
+                if (const auto* target=ObjectiveDisplayed(objective.state)?BestTarget(objective,player.space):nullptr;target&&target->ref.formId!=kPlayerRef) {
+                    o.target=target->ref.formId;o.base=quest->form.formId;o.travel.objective=objective.index;
+                    break;
+                }
+            }
+            if (!o.target) return Write(writer,sink,Error("no_objective_target","No displayed objective of the quest has a target to go to; see quest.state"));
+        }
+        const auto id="world-travel-"+std::to_string(i.request_id);
+        operations_[id]=std::move(o);
+        return Pending(writer,sink,id);
+    }
+    if (command=="player.travel_stop") {
+        auto* travel=const_cast<Operation*>(Travelling());
+        if (!travel) return Write(writer,sink,Error("not_travelling","The player does not travel"));
+        travel->travel.stop=true;
+        return Write(writer,sink,Success({{"stopping",true}}));
+    }
     if (command=="wait.until") {
         Operation o;o.kind=Kind::Wait;o.started=now_();
         o.deadline=o.started+std::chrono::milliseconds(args.value("timeoutMs",static_cast<std::int64_t>(kDefaultWait.count())));
@@ -397,10 +528,82 @@ std::optional<FUSIONMCP_Status> WorldCommands::Invoke(const std::string& command
             if (!args.contains("menu")) return Write(writer,sink,Error("invalid_arguments","menu is required for "+o.condition));
             o.menu=args["menu"].get<std::string>();
         }
+        if (o.condition.starts_with("quest_")||o.condition.starts_with("objective_")) {
+            const auto quest=Quest(args,false,error);
+            if (!quest) return Write(writer,sink,error);
+            o.target=quest->form.formId;
+            const char* key=o.condition=="quest_stage"?"stage":o.condition.starts_with("objective_")?"objective":nullptr;
+            if (key) {
+                if (!args.contains(key)) return Write(writer,sink,Error("invalid_arguments",std::string(key)+" is required for "+o.condition));
+                o.number=args[key].get<std::uint32_t>();
+                const bool known=o.condition=="quest_stage"
+                    ?std::ranges::contains(quest->stagesDone,o.number)||std::ranges::contains(quest->stagesNotDone,o.number)
+                    :std::ranges::contains(quest->objectives,o.number,&QuestObjectiveInfo::index);
+                if (!known) return Write(writer,sink,Error("invalid_arguments",std::string("The quest has no such ")+key));
+            }
+        }
         if (o.condition=="near_player") o.radius=args.value("radius",500.0f);
         const auto id="world-wait-"+std::to_string(i.request_id);
         operations_[id]=std::move(o);
         return Pending(writer,sink,id);
+    }
+    if (command=="quest.state") {
+        // Before the state is read, so a stage set meanwhile shows in both rather than in neither.
+        const auto* log=world_.Quests();
+        const auto seq=log?log->Last():0;
+        const auto q=Quest(args,args.value("aliases",true),error);
+        if (!q) return Write(writer,sink,error);
+        auto result=ToJson(q->form);
+        result["tracked"]=q->tracked;result["running"]=q->running;result["starting"]=q->starting;result["stopping"]=q->stopping;result["currentStage"]=q->currentStage;
+        result["stagesDone"]=q->stagesDone;result["stagesNotDone"]=q->stagesNotDone;
+        result["logSeq"]=log?Json(seq):Json();
+        Json objectives=Json::array();
+        const auto space=world_.InspectRef(kPlayerRef).space;
+        for (const auto& o:q->objectives) {
+            Json targets=Json::array();
+            for (const auto& t:o.targets) targets.push_back({{"alias",Printable(t.alias)},{"ref",BriefRef(t.ref,space)},{"conditionsPass",t.conditionsPass},
+                {"marker",BriefRef(t.marker,space)}});
+            Json objective={{"index",o.index},{"state",ObjectiveState(o.state)},{"text",Printable(o.text)},{"targets",std::move(targets)}};
+            if (const auto* problem=MarkerProblem(o)) objective["markerProblem"]=problem;
+            objectives.push_back(std::move(objective));
+        }
+        result["objectives"]=std::move(objectives);
+        if (!args.value("aliases",true)) return Write(writer,sink,Success(std::move(result)));
+        Json aliases=Json::array();
+        for (const auto& a:q->aliases) {
+            Json alias={{"id",a.id},{"name",Printable(a.name)},{"type",Printable(a.type)},{"optional",a.optional},{"filled",a.filled}};
+            if (a.location.found) alias["location"]=ToJson(a.location);
+            for (std::size_t n=0;n<a.refs.size();++n) {
+                const auto& r=a.refs[n];
+                Json ref={{"refId",Hex(r.formId,8)},{"base",Printable(r.base.editorId.empty()?Hex(r.base.localId,6)+":"+r.base.plugin:r.base.editorId)},
+                    {"name",Printable(r.name)},{"cell",Printable(r.cell)},{"enabled",r.enabled},{"has3D",r.has3D}};
+                if (r.distanceToPlayer>=0) ref["distanceToPlayer"]=Round(r.distanceToPlayer);
+                if (r.isActor) ref["dead"]=static_cast<bool>(a.dead[n]);
+                alias["refs"].push_back(std::move(ref));
+            }
+            aliases.push_back(std::move(alias));
+        }
+        result["aliases"]=std::move(aliases);result["aliasesTruncated"]=q->aliasesTruncated;
+        return Write(writer,sink,Success(std::move(result)));
+    }
+    if (command=="quest.log") {
+        const auto* log=world_.Quests();
+        if (!log) return Write(writer,sink,Error("unavailable","Quest events are not recorded"));
+        std::optional<std::uint32_t> only;
+        if (args.contains("quest")) {
+            const auto quest=Quest(args,false,error);
+            if (!quest) return Write(writer,sink,error);
+            only=quest->form.formId;
+        }
+        const auto page=log->Read(args.value("since",std::uint64_t{0}),only,args.value("limit",std::size_t{200}));
+        Json events=Json::array();
+        for (const auto& e:page.events) {
+            Json event={{"seq",e.seq},{"unixMs",e.unixMs},{"gameDays",Precise(e.gameDays)},{"kind",e.kind}};
+            if (e.questId) {event["quest"]=Hex(e.questId,8);event["editorId"]=Printable(e.editorId);}
+            if (e.stage>=0) {event["stage"]=e.stage;event["item"]=e.item;}
+            events.push_back(std::move(event));
+        }
+        return Write(writer,sink,Success({{"events",std::move(events)},{"next",page.next},{"last",page.last},{"more",page.next<page.last},{"lost",page.lost}}));
     }
     if (command=="anim.variables") {
         const auto ref=reference("target",nullptr);
@@ -606,6 +809,25 @@ bool WorldCommands::ConditionMet(Operation& o,std::string& observed) {
         observed=open?"open":"closed";
         return open==(o.condition=="messagebox_open");
     }
+    if (o.condition=="dialogue_choice") {
+        const auto d=world_.Dialogue();
+        observed=!d.open?"no dialogue":d.awaitingChoice?"choice expected by "+Printable(d.speaker):"dialogue open, no choice expected";
+        return d.open&&d.awaitingChoice;
+    }
+    if (o.condition.starts_with("quest_")||o.condition.starts_with("objective_")) {
+        const auto q=world_.Quest(o.target,false);
+        if (!q) {observed="quest not loaded";return false;}
+        if (o.condition=="quest_running"||o.condition=="quest_stopped") {
+            observed=q->running?"running":q->starting?"starting":q->stopping?"stopping":"stopped";
+            return o.condition=="quest_running"?q->running:!q->running&&!q->starting&&!q->stopping;
+        }
+        observed=std::string(q->running?"running":"stopped")+", current stage "+std::to_string(q->currentStage);
+        if (o.condition=="quest_stage") return std::ranges::contains(q->stagesDone,o.number);
+        const auto it=std::ranges::find(q->objectives,o.number,&QuestObjectiveInfo::index);
+        if (it==q->objectives.end()) return false;
+        observed+=std::string(", objective ")+ObjectiveState(it->state);
+        return o.condition=="objective_completed"?ObjectiveCompleted(it->state):it->state==1||it->state==3||it->state==5;
+    }
     const auto ref=world_.InspectRef(o.target);
     if (!ref.found) {observed="reference not loaded";return false;}
     if (o.condition=="ref_3d") {observed=ref.has3D?"3D loaded":"no 3D";return ref.has3D;}
@@ -620,8 +842,113 @@ bool WorldCommands::ConditionMet(Operation& o,std::string& observed) {
     return actor.inCombat==(o.condition=="in_combat");
 }
 
+const WorldCommands::Operation* WorldCommands::Travelling() const {
+    for (const auto& [id,o]:operations_) if (o.kind==Kind::Travel) return &o;
+    return nullptr;
+}
+
+std::optional<Json> WorldCommands::TravelStep(Operation& o,RequestTime now) {
+    auto& t=o.travel;
+    const auto player=world_.InspectRef(kPlayerRef);
+    RefInfo destination,marker;
+    bool objectiveLost=false;
+    if (!t.toPosition) destination=world_.InspectRef(o.target);
+    if (t.objective) {
+        const auto quest=world_.Quest(o.base,false);
+        objectiveLost=true;
+        if (quest) for (const auto& objective:quest->objectives) if (objective.index==*t.objective&&ObjectiveDisplayed(objective.state))
+            for (const auto& target:objective.targets) if (target.ref.found&&target.ref.formId==o.target&&target.conditionsPass) {
+                objectiveLost=false;marker=target.marker;
+            }
+    }
+    const auto goalAt=t.toPosition?t.position:destination.position;
+    const bool here=t.toPosition||(destination.space&&destination.space==player.space);
+    const auto left=Distance(player.position,goalAt);
+    const auto report=[&](const std::string& reason,const std::string& detail=std::string())->std::optional<Json> {
+        Json doors=Json::array();
+        for (const auto& used:t.doors) doors.push_back({{"refId",used.door.found?Json(Hex(used.door.formId,8)):Json()},{"name",Printable(used.door.name)},
+            {"from",used.from},{"to",used.to}});
+        Json to=t.toPosition?Json{{"position",ToJson(t.position)}}:Json{{"refId",Hex(o.target,8)},{"name",Printable(destination.name)},{"in",Place(destination)}};
+        if (t.objective) {to["quest"]=Hex(o.base,8);to["objective"]=*t.objective;}
+        return Success({{"arrived",reason=="arrived"},{"reason",reason},{"message",TravelReason(reason)},{"detail",detail.empty()?Json():Json(Printable(detail))},
+            {"destination",std::move(to)},{"position",ToJson(player.position)},{"cell",Printable(player.cell)},{"worldspace",Printable(player.worldspace)},
+            {"distanceLeft",here?Json(Round(left)):Json()},{"doors",std::move(doors)},{"elapsedMs",Ms(o.started,now)}});
+    };
+    if (t.stop) return report("cancelled");
+    const auto ready=game_.SampleReadiness();
+    if (!ready.sampled||ready.loadingMenuOpen||!ready.playerPresent||!ready.parentCellAttached||!ready.player3DLoaded) {
+        // A load is no standstill, and the engine forgets the path in it.
+        t.goal.reset();t.progressTime=now;
+        return now>=o.deadline?report("timeout"):std::nullopt;
+    }
+    const auto s=world_.Travel();
+    if (s.dead) return report("dead");
+    if (player.space!=t.space) {
+        // A position lies in the space it was given in.
+        t.doors.push_back({t.door,t.from,Place(player)});
+        if (t.toPosition) return report("destination_lost","The player left the space of the position");
+        t.space=player.space;t.door={};t.ownRoute=false;t.goal.reset();t.doorUsedAt.reset();t.progressTime=now;t.progressAt=player.position;
+    }
+    if (s.inCombat) return report("combat");
+    if (world_.Dialogue().open) return report("dialogue");
+    if (!s.menu.empty()) return report("menu",s.menu);
+    if (!t.toPosition&&(!destination.found||destination.deleted)) return report("destination_lost");
+    if (objectiveLost) return report("objective_changed");
+    if (now>=o.deadline) return report("timeout");
+    if (lastRequest_&&now-std::max(o.started,lastRequest_())>=kClientGone) return report("client_gone");
+    if (t.doorUsedAt) return now-*t.doorUsedAt>=kDoorOpens?report("door_failed"):std::nullopt;
+    if (s.occupied.empty()) t.occupiedSince.reset();
+    else {
+        // On the way a short loss of the controls is no scene.
+        if (!t.occupiedSince) t.occupiedSince=now;
+        if ((!t.goal&&t.doors.empty())||now-*t.occupiedSince>=kOccupied) return report("occupied",s.occupied);
+        if (!t.goal||!s.driven) return std::nullopt;
+    }
+
+    const bool settled=t.goal&&s.driven&&now-t.droveAt>=kPathSettles;
+    const bool ended=settled&&(s.complete||s.failed)&&!s.pathing;
+    // The engine reports a path to a terminal on a desk as short or failed at its very end, with the player in front of it: within reach
+    // that is an arrival, further off a wall can lie between.
+    const bool whole=!s.failed&&!s.incomplete;
+    if (here&&left<=o.radius&&ended&&(whole||left<=kReach||(!s.failed&&!t.toPosition&&world_.InSight(o.target))))
+        return report("arrived",whole?"":"The path ended just short of the destination");
+    if (s.lockedDoor.found) return report("locked_door",s.lockedDoor.name+" "+Hex(s.lockedDoor.formId,8));
+    t.from=Place(player);
+    if (!here) {
+        // The marker's door for a quest target, else the one the engine's path to the destination goes through.
+        if (marker.found&&marker.formId!=o.target&&!t.ownRoute) t.door=marker;
+        else if (!t.door.found) t.door=s.nextDoor;
+        if (t.door.found) t.door=world_.InspectRef(t.door.formId);
+        const bool onPath=t.door.found&&s.nextDoor.formId==t.door.formId;
+        if (t.door.found&&t.door.space==player.space&&(settled||onPath)&&!s.failed&&t.door.distanceToPlayer<=(ended?kDoorReach:kDoorReach/2)&&
+            world_.InSight(t.door.formId)) {
+            std::string refused;
+            if (!world_.UseDoor(t.door.formId,refused))
+                return report(refused=="locked"?"locked_door":"door_failed",t.door.name+" "+Hex(t.door.formId,8)+(refused=="locked"?"":": "+refused));
+            t.goal.reset();t.doorUsedAt=now;
+            return std::nullopt;
+        }
+    }
+    // The marker's route can be older than the doors: one try without it.
+    if (ended&&!here&&!t.ownRoute&&t.goal->ref!=o.target) {t.ownRoute=true;t.door={};t.goal.reset();}
+    TravelGoal want{t.toPosition?0u:!here&&!t.ownRoute&&t.door.found?t.door.formId:o.target,t.position,t.run};
+    const auto wantAt=want.ref?world_.InspectRef(want.ref).position:t.position;
+    if (!t.goal||!s.driven||t.goal->ref!=want.ref||Distance(wantAt,t.goalAt)>=kGoalMoved) {
+        std::string refused;
+        if (!world_.DrivePlayer(want,refused)) return report("no_path",refused);
+        t.goal=want;t.goalAt=wantAt;t.droveAt=now;
+        return std::nullopt;
+    }
+    if (Distance(player.position,t.progressAt)>=kProgress) t.moved=true;
+    if (ended) return report("no_path",t.moved?"":"The player never got moving: every way is locked or closed, or he stands off the game's path network: then step onto open ground and travel again");
+    if (Distance(player.position,t.progressAt)>=kProgress) {t.progressAt=player.position;t.progressTime=now;}
+    else if (now-t.progressTime>=kStuckAfter) return report("stuck");
+    return std::nullopt;
+}
+
 void WorldCommands::Finish(Operation& o) {
     std::string ignored;
+    if (o.kind==Kind::Travel) world_.ReleasePlayer();
     if (o.kind==Kind::Hold) for (const auto c:o.controls) world_.SetControl(c,false,ignored);
     if (o.kind==Kind::Key) world_.SendButton(o.device,o.idCode,false,Seconds(o.started,now_()),ignored);
     if (o.kind==Kind::Watch&&o.watchId) {world_.StopAnimWatch(o.watchId);o.watchId=0;}
@@ -690,6 +1017,10 @@ std::optional<FUSIONMCP_Status> WorldCommands::Poll(const std::string& operation
         for (const auto& r:placed) refs.push_back(ToJson(r));
         return done(Success({{"base",Hex(o.base,8)},{"anchor",Hex(o.target,8)},{"requested",o.count},{"references",std::move(refs)},
             {"complete",complete},{"note","Placed by the engine's PlaceAtMe and found as new references of the base near the anchor."}}));
+    }
+    case Kind::Travel: {
+        const auto report=TravelStep(o,now);
+        return report?done(*report):FUSIONMCP_PENDING;
     }
     case Kind::Watch: {
         for (auto& e:world_.DrainAnimWatch(o.watchId)) {

@@ -20,6 +20,10 @@ void IdleWatchdog::Touch() {
     std::scoped_lock lock(mutex_);
     last_=now_();
 }
+RequestTime IdleWatchdog::LastRequest() const {
+    std::scoped_lock lock(mutex_);
+    return last_;
+}
 bool IdleWatchdog::Expired() {
     std::scoped_lock lock(mutex_);
     if (!minutes_||fired_||now_()-last_<std::chrono::minutes(minutes_)) return false;

@@ -43,6 +43,8 @@ public:
     void SampleOnGame(EpochId epoch);
     bool NeedsGameWake() const;
     // f4fs.* calls for fusionmcp.perf.sample's GPU zones; called only from a B21 worker thread.
+    // When a client last asked for anything; travel ends without one.
+    void SetLastRequest(RequestBroker::NowFn lastRequest);
     void SetF4fs(std::function<Json(const std::string& tool,const Json& args)> caller);
 private:
     struct State;

@@ -1,8 +1,10 @@
 #include "core/TestCommands.h"
 #include "core/ConsoleCapture.h"
+#include "core/FrameBurst.h"
 #include "core/Measurements.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
@@ -39,6 +41,10 @@ constexpr const char* kStatsSchema=R"({"type":"object","properties":{
 "whiteThreshold":{"type":"number","minimum":0,"maximum":1},"blackThreshold":{"type":"number","minimum":0,"maximum":1},
 "transfer":{"enum":["srgb","pq","linear"]},"hideHud":{"type":"boolean"},"label":{"type":"string","minLength":1,"maxLength":40},
 "source":{"enum":["backbuffer","f4fs_hdr"]}},"additionalProperties":false})";
+constexpr const char* kBurstSchema=R"({"type":"object","properties":{
+"durationMs":{"type":"integer","minimum":100,"maximum":60000},"halvings":{"type":"integer","minimum":0,"maximum":4},
+"label":{"type":"string","minLength":1,"maxLength":40},
+"timeoutMs":{"type":"integer","minimum":1,"maximum":600000}},"additionalProperties":false})";
 constexpr const char* kPerfSchema=R"({"type":"object","properties":{
 "durationMs":{"type":"integer","minimum":100,"maximum":60000},"gpuZones":{"type":"boolean"},
 "timeoutMs":{"type":"integer","minimum":1,"maximum":600000}},"additionalProperties":false})";
@@ -83,7 +89,7 @@ Json RefJson(const RefInfo& r) {
 }
 Json ArtifactJson(const FrameCapture::Status& s) {
     const auto& a=s.artifact;
-    return {{"name",s.name},{"path",Printable(s.path)},{"mimeType","image/png"},{"bytes",a.bytes},{"width",a.width},{"height",a.height},
+    return {{"name",s.name},{"path",PathText(s.path)},{"mimeType","image/png"},{"bytes",a.bytes},{"width",a.width},{"height",a.height},
         {"sha256",a.sha256}};
 }
 std::optional<std::uint32_t> ParseHexId(const std::string& text) {
@@ -126,6 +132,9 @@ std::vector<TestCommands::Spec> TestCommands::Specs() {
             "near-black (max channel of the display value against whiteThreshold 0.98 / blackThreshold 0.02). transfer: srgb "
             "(default), pq for HDR10 swap chains, linear. source f4fs_hdr (F4FS pre-tonemap HDR target) reports why it is unavailable.",
             kStatsSchema,mutating|async},
+        {"capture.burst","Async: record every presented frame for durationMs (default 5000), halved in size halvings times (default 3: "
+            "240x135 at 1080p), into one .fburst file of raw frames with their times. Shows one-frame flashes, pops and late "
+            "scenery. At most 768 MB are kept; full says that the recording ended early.",kBurstSchema,mutating|async},
         {"perf.sample","Async: frame times over durationMs (default 5000) from the game's own presents: count, mean, p50, p99, p99.9, "
             "max and fps. gpuZones (default true) adds F4FS's GPU zone timings (f4fs.inspect kind=perf, the ring behind "
             "[Overlay] iMode=1) and says why when they are unavailable.",kPerfSchema,async},
@@ -327,6 +336,20 @@ std::optional<FUSIONMCP_Status> TestCommands::Invoke(const std::string& command,
         operations_[id]=std::move(o);
         return Pending(writer,sink,id);
     }
+    if (command=="capture.burst") {
+        auto* frames=game_.Frames();
+        if (!frames||!frames->Installed())
+            return Write(writer,sink,Error("unavailable","Native frame capture is unavailable: "+(frames?frames->Detail():std::string("no present hook"))));
+        auto label=args.value("label",std::string("burst"));
+        std::erase_if(label,[](unsigned char c){return !std::isalnum(c)&&c!='_'&&c!='-';});
+        const auto file=frames->Directory()/(label+"_"+std::to_string(i.request_id)+".fburst");
+        Operation o;o.kind=Kind::Burst;o.started=now_();o.durationMs=args.value("durationMs",5000u);
+        if (!frames->Burst().Start(file,double(o.durationMs),args.value("halvings",3)))
+            return Write(writer,sink,Error("busy","Another burst is being recorded or written"));
+        const auto id="capture-burst-"+std::to_string(i.request_id);
+        operations_[id]=std::move(o);
+        return Pending(writer,sink,id);
+    }
     if (command=="perf.sample") {
         auto* frames=game_.Frames();
         if (!frames||!frames->Installed())
@@ -394,6 +417,7 @@ std::optional<FUSIONMCP_Status> TestCommands::Invoke(const std::string& command,
 void TestCommands::Finish(Operation& o) {
     std::string ignored;
     if (o.kind==Kind::Path) world_.SetCameraDriver({},ignored);
+    if (o.kind==Kind::Burst&&game_.Frames()) game_.Frames()->Burst().Cancel();
     if (o.frameId&&game_.Frames()) {game_.Frames()->Cancel(o.frameId);o.frameId=0;}
     if (o.waiter) o.waiter->Stop();
     if (o.restoreHud) {world_.SetHudVisible(true);o.restoreHud=false;}
@@ -461,6 +485,17 @@ std::optional<FUSIONMCP_Status> TestCommands::Poll(const std::string& operation,
         result["swapChainFormat"]=status.dxgiFormat;result["presentCount"]=status.presentCount;result["hudHidden"]=o.restoreHud;
         result["note"]="Measured on the exact frame saved as artifact.name (display-referred, post-tonemap, HUD included unless hidden)";
         return done(Success(std::move(result)));
+    }
+    case Kind::Burst: {
+        const auto status=frames->Burst().Poll();
+        if (status.state==FrameBurst::State::Done)
+            return done(Success({{"path",status.path},{"frames",status.frames},{"width",status.width},{"height",status.height},{"full",status.full}}));
+        if (status.state==FrameBurst::State::Failed) return done(Error("capture_failed",status.message));
+        if (status.state==FrameBurst::State::Recording&&Ms(o.started,now)>double(o.durationMs)+3000) {
+            frames->Burst().Cancel();
+            return done(Error("not_presenting","The game stopped presenting before the recording was over"));
+        }
+        return FUSIONMCP_PENDING;
     }
     case Kind::Perf: {
         if (!o.job) {

@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace fusionmcp {
+class FrameBurst;
 enum class PixelLayout {Unsupported,Rgba8,Bgra8,Rgb10A2};
 // dxgiFormat is a DXGI_FORMAT value.
 PixelLayout ClassifyFormat(std::uint32_t dxgiFormat) noexcept;
@@ -59,7 +60,8 @@ public:
     };
     struct Status {
         State state=State::Failed;
-        std::string code,message,name,path;
+        std::string code,message,name;
+        std::filesystem::path path;
         ArtifactInfo artifact;
         std::uint32_t dxgiFormat=0;
         std::uint64_t presentCount=0;
@@ -81,6 +83,7 @@ public:
     Admission Request(Options options={});
     Status Poll(std::uint64_t id);
     void Cancel(std::uint64_t id);
+    FrameBurst& Burst() noexcept {return *burst_;}
     // Filesystem only: the PNGs in Directory().
     std::vector<FileEntry> Files() const;
     // Times of the most recent presents (up to kPresentHistory), oldest first.
@@ -113,6 +116,7 @@ private:
     void Work(std::stop_token stop);
     std::string NotPresentingMessage(const Entry& entry,RequestTime now) const;
 
+    std::unique_ptr<FrameBurst> burst_;
     std::filesystem::path directory_;
     RequestBroker::NowFn now_;
     Limits limits_;

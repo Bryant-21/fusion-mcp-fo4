@@ -136,7 +136,7 @@ std::string NativeUnavailable(FrameCapture* frames) {
 }
 Json NativeArtifact(const FrameCapture::Status& s) {
     const auto& a=s.artifact;
-    return {{"name",s.name},{"path",PrintableText(s.path)},{"mimeType","image/png"},{"bytes",a.bytes},{"width",a.width},
+    return {{"name",s.name},{"path",PathText(s.path)},{"mimeType","image/png"},{"bytes",a.bytes},{"width",a.width},
         {"height",a.height},{"bitDepth",a.bitDepth},{"colorType",a.colorType},{"sha256",a.sha256}};
 }
 }
@@ -397,7 +397,7 @@ struct BuiltinCommands::State {
             if (!o.job->done.load(std::memory_order_acquire)) return FUSIONMCP_PENDING;
             const auto& info=o.job->info;
             if (!info.ok) return Write(writer,sink,Error("capture_failed",info.error));
-            return Write(writer,sink,Success({{"artifact",{{"name",o.candidate.name},{"path",o.candidate.path},{"mimeType","image/png"},
+            return Write(writer,sink,Success({{"artifact",{{"name",o.candidate.name},{"path",PathText(o.candidate.path)},{"mimeType","image/png"},
                 {"bytes",info.bytes},{"width",info.width},{"height",info.height},{"bitDepth",info.bitDepth},{"colorType",info.colorType},
                 {"sha256",info.sha256}}},{"source","engine_screenshot"},{"completion","file_verified"},{"hdr",false},{"hudHidden",o.hidHud},
                 {"colorProcessing","Engine-encoded PNG of the presented SDR frame; HDR values are not preserved"}}));
@@ -618,7 +618,7 @@ std::vector<ProviderRegistry::ControlTool> BuiltinCommands::ControlTools() {
                 }
                 auto preview=EncodePreview(chosen.path,args.value("maxWidth",1280u),kMaxImageBase64Bytes);
                 if (!preview.ok) return Error("capture_failed",preview.error);
-                Json result={{"name",PrintableText(chosen.name)},{"path",PrintableText(chosen.path)},
+                Json result={{"name",PrintableText(chosen.name)},{"path",PathText(chosen.path)},
                     {"sourceWidth",preview.sourceWidth},{"sourceHeight",preview.sourceHeight},
                     {"width",preview.width},{"height",preview.height},{"quality",preview.quality},
                     {"image",{{"mimeType","image/jpeg"},{"data",std::move(preview.base64)}}}};
@@ -637,6 +637,7 @@ bool BuiltinCommands::RegisterWith(ProviderRegistry& core) {
     for (auto& tool:ControlTools()) if (!core.RegisterControl(std::move(tool))) return false;
     return true;
 }
+void BuiltinCommands::SetLastRequest(RequestBroker::NowFn lastRequest) {if (state_->world) state_->world->SetLastRequest(std::move(lastRequest));}
 SaveLoadCoordinator& BuiltinCommands::Saves() noexcept {return state_->saves;}
 void BuiltinCommands::SampleOnGame(EpochId epoch) {
     if (state_->saves.NeedsSamples()) state_->saves.Sample(state_->services->SampleReadiness(),epoch);

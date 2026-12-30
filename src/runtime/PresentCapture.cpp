@@ -29,7 +29,9 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include "runtime/PresentCapture.h"
+#include "core/FrameBurst.h"
 #include "core/FrameCapture.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -184,12 +186,86 @@ void CopyThroughTestPresent(FrameCapture& capture,IDXGISwapChain* chain,PresentF
     if (FAILED(hr)) capture.Fail(id,"unsupported","includeUi on a flip-model swap chain needs a test Present, which failed (hr="+Hex(hr)+")");
 }
 
+// A burst keeps its copies in flight in a ring, so that no frame waits for the card.
+struct BurstCopies {
+    struct Slot {ComPtr<ID3D11Texture2D> staging;RequestTime at{};bool used=false;};
+    std::array<Slot,8> slots;
+    std::size_t next=0,oldest=0;
+    ComPtr<ID3D11Texture2D> mips;
+    ComPtr<ID3D11ShaderResourceView> view;
+    std::uint32_t width=0,height=0;
+    int level=0;
+    PixelLayout layout=PixelLayout::Unsupported;
+};
+BurstCopies burst;
+
+bool ReadOldest(FrameBurst& out,ID3D11DeviceContext& context,bool wait) {
+    auto& slot=burst.slots[burst.oldest];
+    if (!slot.used) return false;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context.Map(slot.staging.Get(),0,D3D11_MAP_READ,wait?0:D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped))) return false;
+    out.Add(slot.at,burst.width,burst.height,burst.layout,static_cast<const std::uint8_t*>(mapped.pData),mapped.RowPitch);
+    context.Unmap(slot.staging.Get(),0);
+    slot.used=false;
+    burst.oldest=(burst.oldest+1)%burst.slots.size();
+    return true;
+}
+
+bool PrepareBurst(ID3D11Device& device,const D3D11_TEXTURE2D_DESC& frame,int halvings) {
+    burst={};
+    burst.layout=ClassifyFormat(frame.Format);
+    if (burst.layout==PixelLayout::Unsupported||frame.SampleDesc.Count!=1) return false;
+    burst.level=halvings;
+    burst.width=std::max(1u,frame.Width>>halvings);
+    burst.height=std::max(1u,frame.Height>>halvings);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width=frame.Width;desc.Height=frame.Height;desc.MipLevels=UINT(halvings)+1;desc.ArraySize=1;desc.Format=frame.Format;
+    desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (FAILED(device.CreateTexture2D(&desc,nullptr,&burst.mips))||FAILED(device.CreateShaderResourceView(burst.mips.Get(),nullptr,&burst.view))) return false;
+    desc.Width=burst.width;desc.Height=burst.height;desc.MipLevels=1;desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.MiscFlags=0;
+    desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    for (auto& slot:burst.slots) if (FAILED(device.CreateTexture2D(&desc,nullptr,&slot.staging))) return false;
+    return true;
+}
+
+void RecordBurst(FrameBurst& out,IDXGISwapChain* chain) {
+    const auto now=RequestClock::now();
+    const auto halvings=out.Wants(now);
+    if (!halvings&&!burst.mips) return;
+    ComPtr<ID3D11Texture2D> source;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (SUCCEEDED(chain->GetBuffer(0,IID_PPV_ARGS(&source)))) source->GetDevice(&device);
+    if (device) device->GetImmediateContext(&context);
+    if (!context) {out.Fail("The swap chain gave no frame");burst={};return;}
+    if (!halvings) {
+        while (ReadOldest(out,*context.Get(),true)) {}
+        burst={};
+        out.Close();
+        return;
+    }
+    if (!burst.mips) {
+        D3D11_TEXTURE2D_DESC desc{};
+        source->GetDesc(&desc);
+        if (!PrepareBurst(*device.Get(),desc,*halvings)) {out.Fail("This swap chain format cannot be recorded");burst={};return;}
+    }
+    while (ReadOldest(out,*context.Get(),false)) {}
+    auto& slot=burst.slots[burst.next];
+    if (slot.used) ReadOldest(out,*context.Get(),true);
+    context->CopySubresourceRegion(burst.mips.Get(),0,0,0,0,source.Get(),0,nullptr);
+    if (burst.level) context->GenerateMips(burst.view.Get());
+    context->CopySubresourceRegion(slot.staging.Get(),0,0,0,0,burst.mips.Get(),UINT(burst.level),nullptr);
+    slot.at=now;slot.used=true;
+    burst.next=(burst.next+1)%burst.slots.size();
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain,UINT sync,UINT flags) {
     const auto present=originalPresent.load(std::memory_order_acquire);
     auto* capture=target.load(std::memory_order_acquire);
     // The slot is shared by every chain of this class; only the game's chain is captured.
     if (!capture||chain!=GameSwapChain()) return present(chain,sync,flags);
     std::uint64_t afterPresent=0;
+    Guarded(*capture,[&](std::uint64_t&) {RecordBurst(capture->Burst(),chain);});
     Guarded(*capture,[&](std::uint64_t& failing) {
         if (pending.staging) {failing=pending.id;TryFinishReadback(*capture);}
         if (const auto id=capture->OnPresent()) {
@@ -226,7 +302,7 @@ bool InstallPresentCapture(FrameCapture& capture,const char* stage) {
     const auto detail="IDXGISwapChain::Present (vtable slot 8) of the game's swap chain, chained to "+ModuleOf(current)+
         ", installed at "+stage;
     capture.SetInstalled(true,detail);
-    REX::INFO("FusionMCP native capture: {}; screenshots go to {}",detail,capture.Directory().string());
+    REX::INFO("FusionMCP native capture: {}; screenshots go to {}",detail,PathText(capture.Directory()));
     return true;
 }
 }

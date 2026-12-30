@@ -17,6 +17,7 @@ public:
     void Arm(unsigned minutes);
     void Disarm();
     void Touch();
+    RequestTime LastRequest() const;
     // True exactly once when armed and idle for the limit; the caller then quits.
     bool Expired();
     Json Status() const;
